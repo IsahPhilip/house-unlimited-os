@@ -10,6 +10,7 @@ export const PERMISSIONS = [
   "leads:update:assigned",
   "leads:update:all",
   "leads:assign",
+  "whatsapp:review",
 
   "finance:record",
   "finance:verify",
@@ -35,6 +36,7 @@ export const ROLE_PERMISSIONS = {
     "leads:update:assigned",
     "leads:update:all",
     "leads:assign",
+    "whatsapp:review",
     "reports:read",
   ],
 

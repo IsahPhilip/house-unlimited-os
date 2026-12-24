@@ -14,6 +14,7 @@ import {
 import {
   crmLeads,
 } from "./crm-schema.js";
+import { user } from "./schema.js";
 
 // ========================================
 // MESSAGE PROCESSING STATUS
@@ -26,6 +27,7 @@ export const whatsappProcessingStatus =
       "pending",
       "processed",
       "needs_review",
+      "dismissed",
     ],
   );
 
@@ -85,6 +87,14 @@ export const whatsappInboundMessages =
 
       reviewReason: varchar("review_reason", {
         length: 100,
+      }),
+
+      reviewedBy: text("reviewed_by").references(() => user.id, {
+        onDelete: "set null",
+      }),
+
+      reviewedAt: timestamp("reviewed_at", {
+        withTimezone: true,
       }),
 
       messageType: varchar(

@@ -4,7 +4,10 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "build": "npm run build:database && npm run build --workspace api && npm run build --workspace house-unlimited-crm",
+    "build:database": "npm run build --workspace @house-unlimited/database",
+    "test": "npm run build:database && npm run test --workspace api",
+    "test:e2e": "npm run build:database && npm run build --workspace api && npm run test:e2e --workspace api"
   },
   "keywords": [],
   "author": "",

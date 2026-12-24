@@ -1,10 +1,17 @@
-import { Injectable, Logger } from "@nestjs/common";
+import {
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { Cron } from "@nestjs/schedule";
 
 import {
   and,
   asc,
+  count,
+  desc,
   eq,
   inArray,
   isNull,
@@ -78,19 +85,108 @@ export class WhatsAppProcessorService {
         whatsappInboundMessages.nextAttemptAt,
         new Date(),
       ),
-      eq(
-        whatsappInboundMessages.wabaId,
-        this.config.getOrThrow<string>(
-          "WHATSAPP_WABA_ID",
-        ),
-      ),
-      eq(
-        whatsappInboundMessages.phoneNumberId,
-        this.config.getOrThrow<string>(
-          "WHATSAPP_PHONE_NUMBER_ID",
-        ),
-      ),
+      eq(whatsappInboundMessages.wabaId, this.config.getOrThrow<string>("WHATSAPP_WABA_ID")),
+      eq(whatsappInboundMessages.phoneNumberId, this.config.getOrThrow<string>("WHATSAPP_PHONE_NUMBER_ID")),
     );
+  }
+
+  private canRetry(message: Pick<InboundMessage, "wabaId" | "phoneNumberId">) {
+    return this.isEnabled() &&
+      message.wabaId === this.config.get<string>("WHATSAPP_WABA_ID") &&
+      message.phoneNumberId === this.config.get<string>("WHATSAPP_PHONE_NUMBER_ID");
+  }
+
+  async listReviewMessages(page: number, limit: number) {
+    const messages = whatsappInboundMessages;
+    const condition = eq(messages.processingStatus, "needs_review");
+
+    return this.database.db.transaction(async (tx) => {
+      const rows = await tx
+        .select({
+          id: messages.id,
+          senderId: messages.senderId,
+          senderName: messages.senderName,
+          messageType: messages.messageType,
+          textContent: messages.textContent,
+          reviewReason: messages.reviewReason,
+          providerTimestamp: messages.providerTimestamp,
+          wabaId: messages.wabaId,
+          phoneNumberId: messages.phoneNumberId,
+        })
+        .from(messages)
+        .where(condition)
+        .orderBy(desc(messages.receivedAt), desc(messages.id))
+        .limit(limit)
+        .offset((page - 1) * limit);
+      const [result] = await tx.select({ total: count() }).from(messages).where(condition);
+
+      return {
+        items: rows.map(({ wabaId, phoneNumberId, ...message }) => ({
+          ...message,
+          senderPhone: this.normalizePhone(message.senderId),
+          canRetry: this.canRetry({ wabaId, phoneNumberId }),
+        })),
+        total: result.total,
+        page,
+        limit,
+      };
+    }, { isolationLevel: "repeatable read", accessMode: "read only" });
+  }
+
+  async reviewMessage(
+    id: string,
+    reviewer: string,
+    decision: { action: "retry" | "dismiss" } | { action: "link"; leadId: string },
+  ) {
+    await this.database.db.transaction(async (tx) => {
+      const [message] = await tx
+        .select()
+        .from(whatsappInboundMessages)
+        .where(eq(whatsappInboundMessages.id, id))
+        .for("update");
+
+      if (!message) throw new NotFoundException("WhatsApp message not found");
+      if (message.processingStatus !== "needs_review") {
+        throw new ConflictException("This message is no longer awaiting review");
+      }
+
+      const review = { reviewedBy: reviewer, reviewedAt: new Date() };
+
+      if (decision.action === "link") {
+        const [match] = await tx
+          .select({ lead: crmLeads, phone: crmContacts.phoneE164 })
+          .from(crmLeads)
+          .innerJoin(crmContacts, eq(crmContacts.id, crmLeads.contactId))
+          .where(and(eq(crmLeads.id, decision.leadId), isNull(crmLeads.archivedAt)))
+          .for("update", { of: crmLeads });
+
+        if (!match) throw new NotFoundException("Lead not found");
+
+        const senderPhone = this.normalizePhone(message.senderId);
+        if (senderPhone && senderPhone !== match.phone) {
+          throw new ConflictException("The lead contact must have the sender’s phone number");
+        }
+
+        await this.linkMessage(tx, message, match.lead, review);
+        return;
+      }
+
+      if (decision.action === "retry" && !this.canRetry(message)) {
+        throw new ConflictException("Automatic processing is unavailable for this message");
+      }
+
+      await tx.update(whatsappInboundMessages).set(
+        decision.action === "retry"
+          ? {
+              ...review,
+              processingStatus: "pending",
+              reviewReason: null,
+              attemptCount: 0,
+              nextAttemptAt: new Date(),
+            }
+          : { ...review, processingStatus: "dismissed" },
+      ).where(eq(whatsappInboundMessages.id, id));
+    });
   }
 
   @Cron("*/10 * * * * *", {
@@ -316,49 +412,53 @@ export class WhatsAppProcessorService {
         });
       }
 
-      await tx.insert(crmLeadActivities).values({
-        leadId: lead.id,
-        type: "whatsapp_message",
-        description:
-          message.textContent?.trim() ||
-          `[${message.messageType} message]`,
-        performedBy: null,
-        details: {
-          inboundMessageId: message.id,
-          providerMessageId: message.providerMessageId,
-          providerTimestamp:
-            message.providerTimestamp.toISOString(),
-          mediaId: message.mediaId,
-        },
-        createdAt: message.providerTimestamp,
-      });
-
-      const latestContact =
-        lead.lastContactedAt &&
-        lead.lastContactedAt > message.providerTimestamp
-          ? lead.lastContactedAt
-          : message.providerTimestamp;
-
-      await tx
-        .update(crmLeads)
-        .set({
-          lastContactedAt: latestContact,
-          updatedAt: new Date(),
-        })
-        .where(eq(crmLeads.id, lead.id));
-
-      await tx
-        .update(whatsappInboundMessages)
-        .set({
-          leadId: lead.id,
-          processingStatus: "processed",
-          processedAt: new Date(),
-          reviewReason: null,
-        })
-        .where(
-          eq(whatsappInboundMessages.id, message.id),
-        );
+      await this.linkMessage(tx, message, lead);
     });
+  }
+
+  private async linkMessage(
+    tx: Transaction,
+    message: InboundMessage,
+    lead: typeof crmLeads.$inferSelect,
+    review?: { reviewedBy: string; reviewedAt: Date },
+  ) {
+    await tx.insert(crmLeadActivities).values({
+      leadId: lead.id,
+      type: "whatsapp_message",
+      description: message.textContent?.trim() || `[${message.messageType} message]`,
+      performedBy: review?.reviewedBy ?? null,
+      details: {
+        inboundMessageId: message.id,
+        providerMessageId: message.providerMessageId,
+        providerTimestamp: message.providerTimestamp.toISOString(),
+        mediaId: message.mediaId,
+      },
+      createdAt: message.providerTimestamp,
+    });
+
+    const latestContact =
+      lead.lastContactedAt && lead.lastContactedAt > message.providerTimestamp
+        ? lead.lastContactedAt
+        : message.providerTimestamp;
+
+    await tx
+      .update(crmLeads)
+      .set({
+        lastContactedAt: latestContact,
+        updatedAt: new Date(),
+      })
+      .where(eq(crmLeads.id, lead.id));
+
+    await tx
+      .update(whatsappInboundMessages)
+      .set({
+        ...review,
+        leadId: lead.id,
+        processingStatus: "processed",
+        processedAt: new Date(),
+        reviewReason: null,
+      })
+      .where(eq(whatsappInboundMessages.id, message.id));
   }
 
   private async findOrCreateContact(

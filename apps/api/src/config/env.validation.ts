@@ -38,8 +38,9 @@ export function validateEnv(
   }
 
   const whatsappEnabled =
-  config.WHATSAPP_WEBHOOK_ENABLED ??
-  "false";
+    config.WHATSAPP_WEBHOOK_ENABLED ?? "false";
+  const whatsappProcessorEnabled =
+    config.WHATSAPP_PROCESSOR_ENABLED ?? "false";
 
   if (
     whatsappEnabled !== "true" &&
@@ -48,6 +49,20 @@ export function validateEnv(
     throw new Error(
       "WHATSAPP_WEBHOOK_ENABLED must be true or false",
     );
+  }
+
+  if (
+    whatsappProcessorEnabled !== "true" &&
+    whatsappProcessorEnabled !== "false"
+  ) {
+    throw new Error("WHATSAPP_PROCESSOR_ENABLED must be true or false");
+  }
+
+  if (
+    whatsappProcessorEnabled === "true" &&
+    whatsappEnabled !== "true"
+  ) {
+    throw new Error("WhatsApp processing requires the webhook to be enabled");
   }
 
   if (whatsappEnabled === "true") {

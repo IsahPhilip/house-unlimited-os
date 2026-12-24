@@ -15,7 +15,7 @@ import { ScheduleModule } from "@nestjs/schedule";
       isGlobal: true,
       envFilePath: "../../.env",
       ignoreEnvFile:
-        process.env.NODE_ENV === "production",
+        ["production", "test"].includes(process.env.NODE_ENV ?? ""),
       validate: validateEnv,
     }),
     DatabaseModule,
