@@ -146,10 +146,10 @@ export class AccessGuard implements CanActivate {
       return true;
     }
 
-    const allowed = rule.permissions.every(
-      (permission) =>
-        permissions.includes(permission),
-    );
+    const hasPermission = (permission: Permission) => permissions.includes(permission);
+    const allowed = rule.kind === "any-permission"
+      ? rule.permissions.some(hasPermission)
+      : rule.permissions.every(hasPermission);
 
     if (!allowed) {
       throw new ForbiddenException(

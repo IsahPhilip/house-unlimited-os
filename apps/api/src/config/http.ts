@@ -17,6 +17,11 @@ export function configureHttp(app: INestApplication) {
 
   expressApp.all(/^\/api\/auth(?:\/.*)?$/, toNodeHandler(authService.auth));
 
+  expressApp.use('/operations', (_request, response, next) => {
+    response.setHeader('Cache-Control', 'private, no-store');
+    next();
+  });
+
   // WhatsApp signatures cover the original body bytes.
   expressApp.use(
     '/webhooks/whatsapp',

@@ -8,6 +8,7 @@ export default defineConfig({
     "./src/schema.ts",
     "./src/crm-schema.ts",
     "./src/whatsapp-schema.ts",
+    "./src/operations-schema.ts",
   ],
   out: "./drizzle",
   dialect: "postgresql",

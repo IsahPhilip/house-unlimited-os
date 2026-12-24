@@ -9,6 +9,7 @@ import { validateEnv } from "./config/env.validation.js";
 import { CrmModule } from "./crm/crm.module.js";
 import { WhatsAppModule } from "./whatsapp/whatsapp.module.js";
 import { ScheduleModule } from "@nestjs/schedule";
+import { OperationsModule } from "./operations/operations.module.js";
 @Module({
   imports: [
     ConfigModule.forRoot({
@@ -23,6 +24,7 @@ import { ScheduleModule } from "@nestjs/schedule";
     AuthModule,
     CrmModule,
     WhatsAppModule,
+    OperationsModule,
     ScheduleModule.forRoot(),
   ],
   controllers: [AppController],

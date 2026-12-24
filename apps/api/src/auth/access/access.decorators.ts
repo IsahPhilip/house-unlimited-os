@@ -11,13 +11,19 @@ export type AccessRule =
       kind: "authenticated";
     }
   | {
-      kind: "permissions";
+      kind: "permissions" | "any-permission";
       permissions: Permission[];
     };
 
 export const Public = () =>
   SetMetadata(ACCESS_KEY, {
     kind: "public",
+  } satisfies AccessRule);
+
+export const RequireAnyPermission = (first: Permission, ...rest: Permission[]) =>
+  SetMetadata(ACCESS_KEY, {
+    kind: "any-permission",
+    permissions: [first, ...rest],
   } satisfies AccessRule);
 
 export const Authenticated = () =>

@@ -15,3 +15,5 @@ For local development, configure the API from the root `.env.example`. Run `npm 
 Configure the API through the deployment environment and provide the API origin to the web app at build time for its rewrites. Apply migrations with `npm run db:migrate --workspace @house-unlimited/database` before starting the API. Migration `0004_whatsapp_review` adds reviewer metadata and the dismissed status.
 
 Administrators and sales managers can open **WhatsApp Review** to retry, link, or dismiss messages and jump to the unassigned lead list.
+
+Migration `0005_business_operations` adds payment records, construction projects and site reports, and employee records. Staff Access uses the existing Better Auth accounts and roles. Finance records and verifies incoming NGN payments. Construction managers assign supervisors, who can submit reports for their assigned projects. HR manages employee records independently of sign-in accounts, and Reports shows aggregate data for the modules the signed-in user can access.

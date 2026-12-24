@@ -29,7 +29,7 @@ const phoneNumberId = '87654321';
 const { whatsappInboundMessages: inbound } = whatsappSchema;
 const { crmContacts, crmLeadActivities, crmLeads } = crmSchema;
 
-describe('CRM and WhatsApp API', () => {
+describe('Workspace API', () => {
   let app: INestApplication;
   let adminDb: ReturnType<typeof createDatabase>;
   let testDb: ReturnType<typeof createDatabase>;
@@ -105,11 +105,23 @@ describe('CRM and WhatsApp API', () => {
     }
   });
 
-  async function createStaff(role: 'sales_manager' | 'sales_executive') {
+  async function createStaff(
+    role:
+      | 'admin'
+      | 'sales_manager'
+      | 'sales_executive'
+      | 'finance_officer'
+      | 'site_supervisor'
+      | 'hr_officer',
+  ) {
     const email = `${role}@example.test`;
     const { user } = await app.get(AuthService).auth.api.createUser({
       body: { email, name: role, role, password },
     });
+    return { id: user.id, cookie: await signIn(email) };
+  }
+
+  async function signIn(email: string) {
     const response = await request(app.getHttpServer())
       .post('/api/auth/sign-in/email')
       .set('Origin', webOrigin)
@@ -118,11 +130,294 @@ describe('CRM and WhatsApp API', () => {
     const cookies = response.get('Set-Cookie');
     if (!Array.isArray(cookies) || cookies.length === 0)
       throw new Error('Sign-in did not establish a session.');
-    return {
-      id: user.id,
-      cookie: cookies.map((cookie) => cookie.split(';')[0]).join('; '),
-    };
+    return cookies.map((cookie) => cookie.split(';')[0]).join('; ');
   }
+
+  function operation(
+    method: 'get' | 'post' | 'patch',
+    path: string,
+    cookie: string,
+  ) {
+    return request(app.getHttpServer())
+      [method](`/operations${path}`)
+      .set('Cookie', cookie)
+      .set('Origin', webOrigin);
+  }
+
+  describe('Business operations', () => {
+    let admin: { id: string; cookie: string };
+    const day = '2026-01-15';
+
+    beforeAll(async () => {
+      admin = await createStaff('admin');
+    });
+
+    it('records payments once and reserves a single review decision for verifiers', async () => {
+      const finance = await createStaff('finance_officer');
+      const input = {
+        reference: 'pay-e2e-01',
+        payer: 'Test payer',
+        amountNgn: '650000.47',
+        method: 'bank_transfer',
+        paidOn: day,
+      };
+      const { body: payment } = await operation(
+        'post',
+        '/payments',
+        finance.cookie,
+      )
+        .send(input)
+        .expect(201);
+      expect(payment).toMatchObject({
+        status: 'pending',
+        amountNgn: '650000.47',
+        recordedBy: finance.id,
+      });
+      await operation('post', '/payments', finance.cookie)
+        .send({ ...input, reference: 'PAY-E2E-01' })
+        .expect(409);
+      await operation('get', '/payments', agentCookie).expect(403);
+      const reviewPath = `/payments/${payment.id}/review`;
+      await operation('patch', reviewPath, finance.cookie)
+        .send({ status: 'verified' })
+        .expect(403);
+      await operation('patch', reviewPath, admin.cookie)
+        .send({ status: 'rejected' })
+        .expect(400);
+      const results = await Promise.all([
+        operation('patch', reviewPath, admin.cookie).send({
+          status: 'verified',
+        }),
+        operation('patch', reviewPath, admin.cookie).send({
+          status: 'verified',
+        }),
+      ]);
+      expect(results.map(({ status }) => status).sort((a, b) => a - b)).toEqual([200, 409]);
+      const listed = await operation(
+        'get',
+        '/payments?status=verified',
+        finance.cookie,
+      )
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200);
+      expect(listed.body.items).toEqual([
+        expect.objectContaining({ id: payment.id, reviewedBy: admin.id }),
+      ]);
+    });
+
+    it('scopes projects and progress to assigned supervisors and keeps the latest dated report', async () => {
+      const supervisor = await createStaff('site_supervisor');
+      const input = {
+        name: 'Test development',
+        location: 'Victoria Island',
+        status: 'in_progress',
+      };
+      const { body: assigned } = await operation(
+        'post',
+        '/projects',
+        admin.cookie,
+      )
+        .send({ ...input, supervisorId: supervisor.id })
+        .expect(201);
+      const { body: other } = await operation('post', '/projects', admin.cookie)
+        .send({ ...input, name: 'Other development', supervisorId: null })
+        .expect(201);
+      const reports = `/projects/${assigned.id}/site-reports`;
+      const report = {
+        reportOn: day,
+        percentComplete: 65,
+        notes: 'Slab poured',
+      };
+      await operation(
+        'post',
+        `/projects/${other.id}/site-reports`,
+        supervisor.cookie,
+      )
+        .send(report)
+        .expect(404);
+      await operation('post', reports, supervisor.cookie)
+        .send(report)
+        .expect(201);
+      await operation('post', reports, supervisor.cookie)
+        .send({ ...report, reportOn: '2026-01-14', percentComplete: 20 })
+        .expect(201);
+      await operation('patch', `/projects/${assigned.id}`, supervisor.cookie)
+        .send({ ...input, supervisorId: null })
+        .expect(403);
+      const listed = await operation(
+        'get',
+        '/projects',
+        supervisor.cookie,
+      ).expect(200);
+      expect(listed.body.items).toEqual([
+        expect.objectContaining({
+          project: expect.objectContaining({ id: assigned.id }),
+          progress: 65,
+        }),
+      ]);
+      expect(
+        (await operation('get', reports, supervisor.cookie).expect(200)).body
+          .total,
+      ).toBe(2);
+      await operation('patch', `/projects/${assigned.id}`, admin.cookie)
+        .send({ ...input, supervisorId: null })
+        .expect(200);
+      await operation('get', reports, supervisor.cookie).expect(404);
+    });
+
+    it('lets HR create and update employees and protects the directory', async () => {
+      const hr = await createStaff('hr_officer');
+      const input = {
+        employeeCode: 'employee-01',
+        fullName: 'Test Employee',
+        workEmail: null,
+        department: 'Operations',
+        jobTitle: 'Coordinator',
+        hiredOn: day,
+        status: 'active',
+      };
+      const { body: employee } = await operation(
+        'post',
+        '/employees',
+        hr.cookie,
+      )
+        .send(input)
+        .expect(201);
+      await operation('get', '/employees', managerCookie).expect(403);
+      await operation('post', '/employees', hr.cookie).send(input).expect(409);
+      const { body: second } = await operation('post', '/employees', hr.cookie)
+        .send({ ...input, employeeCode: 'employee-02' })
+        .expect(201);
+      await operation('patch', `/employees/${second.id}`, hr.cookie)
+        .send(input)
+        .expect(409);
+      await operation('patch', `/employees/${employee.id}`, hr.cookie)
+        .send({ ...input, status: 'on_leave' })
+        .expect(200);
+      const listed = await operation(
+        'get',
+        '/employees?q=operations&status=on_leave',
+        hr.cookie,
+      ).expect(200);
+      expect(listed.body.items).toEqual([
+        expect.objectContaining({
+          id: employee.id,
+          employeeCode: 'EMPLOYEE-01',
+        }),
+      ]);
+      await operation('get', '/employees?status=inactive', hr.cookie).expect(
+        200,
+      );
+    });
+
+    it('limits reports to authorized modules and applies inclusive business dates', async () => {
+      const reportDay = '2026-02-15';
+      const { body: payment } = await operation(
+        'post',
+        '/payments',
+        admin.cookie,
+      )
+        .send({
+          reference: 'REPORT-PAYMENT',
+          payer: 'Report payer',
+          amountNgn: '650000.47',
+          method: 'cash',
+          paidOn: reportDay,
+        })
+        .expect(201);
+      await operation('patch', `/payments/${payment.id}/review`, admin.cookie)
+        .send({ status: 'verified' })
+        .expect(200);
+      const { body: project } = await operation(
+        'post',
+        '/projects',
+        admin.cookie,
+      )
+        .send({
+          name: 'Report project',
+          location: 'Lagos',
+          status: 'in_progress',
+          supervisorId: null,
+        })
+        .expect(201);
+      await operation(
+        'post',
+        `/projects/${project.id}/site-reports`,
+        admin.cookie,
+      )
+        .send({
+          reportOn: reportDay,
+          percentComplete: 25,
+          notes: 'Report fixture',
+        })
+        .expect(201);
+      await operation('post', '/employees', admin.cookie)
+        .send({
+          employeeCode: 'REPORT-HIRE',
+          fullName: 'Report employee',
+          workEmail: null,
+          department: 'Reporting',
+          jobTitle: 'Coordinator',
+          hiredOn: reportDay,
+          status: 'active',
+        })
+        .expect(201);
+      const path = `/reports?from=${reportDay}&to=${reportDay}`;
+      await operation('get', path, agentCookie).expect(403);
+      const sales = await operation('get', path, managerCookie).expect(200);
+      expect(sales.body).toMatchObject({
+        crm: expect.any(Array),
+        finance: null,
+        construction: null,
+        workforce: null,
+      });
+      const all = await operation('get', path, admin.cookie).expect(200);
+      expect(all.body).toMatchObject({
+        finance: [{ status: 'verified', total: 1, amountNgn: '650000.47' }],
+        construction: { siteReports: 1 },
+        workforce: { hired: 1 },
+      });
+      await operation(
+        'get',
+        `/reports?from=${reportDay}&to=2026-02-14`,
+        admin.cookie,
+      ).expect(400);
+    });
+
+    it('delegates staff administration to Better Auth and suspends existing access', async () => {
+      const email = 'new-staff@example.test';
+      await operation('get', '/staff', managerCookie).expect(403);
+      const { body: employee } = await operation('post', '/staff', admin.cookie)
+        .send({ name: 'New Staff', email, password, roles: ['viewer'] })
+        .expect(201);
+      const cookie = await signIn(email);
+      await operation('get', '/employees', cookie).expect(403);
+      const staffPath = `/staff/${employee.id}`;
+      await operation('patch', staffPath, admin.cookie)
+        .send({ action: 'roles', roles: ['hr_officer'] })
+        .expect(204);
+      await operation('get', '/employees', cookie).expect(200);
+      await operation('patch', `/staff/${admin.id}`, admin.cookie)
+        .send({ action: 'suspend' })
+        .expect(403);
+      await operation('patch', staffPath, admin.cookie)
+        .send({ action: 'suspend' })
+        .expect(204);
+      await operation('get', '/employees', cookie).expect(401);
+      const list = await operation(
+        'get',
+        `/staff?q=${encodeURIComponent(email)}`,
+        admin.cookie,
+      ).expect(200);
+      expect(list.body.items).toEqual([
+        expect.objectContaining({ id: employee.id, suspended: true }),
+      ]);
+      await operation('patch', staffPath, admin.cookie)
+        .send({ action: 'restore' })
+        .expect(204);
+      await operation('get', '/employees', await signIn(email)).expect(200);
+    });
+  });
 
   async function createLead(cookie: string, phone: string) {
     const response = await request(app.getHttpServer())

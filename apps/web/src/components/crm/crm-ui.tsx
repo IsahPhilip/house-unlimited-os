@@ -93,6 +93,15 @@ export function StatusBadge({
   status: string;
 }) {
   const colors: Record<string, string> = {
+    active: "bg-emerald-50 text-emerald-700",
+    completed: "bg-emerald-50 text-emerald-700",
+    in_progress: "bg-blue-50 text-blue-700",
+    on_hold: "bg-amber-50 text-amber-700",
+    on_leave: "bg-amber-50 text-amber-700",
+    pending: "bg-amber-50 text-amber-700",
+    rejected: "bg-red-50 text-red-700",
+    suspended: "bg-red-50 text-red-700",
+    verified: "bg-emerald-50 text-emerald-700",
     new: "bg-blue-50 text-blue-700",
     contacted:
       "bg-amber-50 text-amber-700",

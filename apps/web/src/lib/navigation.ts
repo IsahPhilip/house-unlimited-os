@@ -15,7 +15,6 @@ export type NavigationItem = {
   icon: NavigationIcon;
   description: string;
   permissions: readonly string[];
-  status: "ready" | "planned";
 };
 
 export const navigationItems: NavigationItem[] = [
@@ -25,7 +24,6 @@ export const navigationItems: NavigationItem[] = [
     icon: "dashboard",
     description: "Your workspace overview.",
     permissions: [],
-    status: "ready",
   },
   {
     title: "Leads",
@@ -38,7 +36,6 @@ export const navigationItems: NavigationItem[] = [
       "leads:read:assigned",
       "leads:read:all",
     ],
-    status: "ready",
   },
   {
     title: "WhatsApp Review",
@@ -46,7 +43,6 @@ export const navigationItems: NavigationItem[] = [
     icon: "whatsapp",
     description: "Review inbound WhatsApp messages.",
     permissions: ["whatsapp:review"],
-    status: "ready",
   },
   {
     title: "Finance",
@@ -58,7 +54,6 @@ export const navigationItems: NavigationItem[] = [
       "finance:record",
       "finance:verify",
     ],
-    status: "planned",
   },
   {
     title: "Construction",
@@ -70,7 +65,6 @@ export const navigationItems: NavigationItem[] = [
       "construction:manage",
       "construction:report",
     ],
-    status: "planned",
   },
   {
     title: "Employees",
@@ -81,7 +75,6 @@ export const navigationItems: NavigationItem[] = [
     permissions: [
       "hr:manage",
     ],
-    status: "planned",
   },
   {
     title: "Reports",
@@ -92,7 +85,6 @@ export const navigationItems: NavigationItem[] = [
     permissions: [
       "reports:read",
     ],
-    status: "planned",
   },
   {
     title: "Staff Access",
@@ -103,7 +95,6 @@ export const navigationItems: NavigationItem[] = [
     permissions: [
       "staff:manage",
     ],
-    status: "planned",
   },
   {
     title: "My Profile",
@@ -112,7 +103,6 @@ export const navigationItems: NavigationItem[] = [
     description:
       "View your account information and assigned roles.",
     permissions: [],
-    status: "ready",
   },
 ];
 

@@ -2,7 +2,7 @@ import "server-only";
 
 import { cache } from "react";
 import { headers } from "next/headers";
-import { redirect } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 
 export type StaffProfile = {
   id: string;
@@ -64,5 +64,13 @@ export async function requireStaff() {
     redirect("/login");
   }
 
+  return staff;
+}
+
+export async function requireWorkspacePermission(...permissions: string[]) {
+  const staff = await requireStaff();
+  if (!permissions.some((permission) => staff.permissions.includes(permission))) {
+    notFound();
+  }
   return staff;
 }

@@ -36,6 +36,10 @@ const nextConfig: NextConfig = {
         source: "/api/crm/whatsapp-review/:path*",
         destination: `${apiUrl}/whatsapp-review/:path*`,
       },
+      {
+        source: "/api/crm/operations/:path*",
+        destination: `${apiUrl}/operations/:path*`,
+      },
     ];
   },
 };

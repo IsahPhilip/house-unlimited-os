@@ -150,15 +150,6 @@ export default async function DashboardPage() {
                   {module.description}
                 </p>
 
-                {module.status ===
-                  "planned" && (
-
-                  <p className="mt-4 text-xs text-gray-500">
-                    Setup pending
-                  </p>
-
-                )}
-
               </Link>
 
             ))}
