@@ -226,7 +226,8 @@ export class CrmService {
             : undefined,
         ),
       )
-      .limit(2);
+      .limit(2)
+      .for("update");
 
     if (matches.length !== 1) {
       throw new ConflictException(

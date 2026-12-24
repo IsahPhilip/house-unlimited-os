@@ -240,6 +240,10 @@ export const crmLeads = pgTable(
       length: 255,
     }),
 
+    whatsappAdSourceId: varchar("whatsapp_ad_source_id", {
+      length: 255,
+    }),
+
     assignedTo: text("assigned_to")
       .references(
         () => user.id,

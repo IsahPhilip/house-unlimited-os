@@ -2,6 +2,7 @@ import {
   pgTable,
   pgEnum,
   uuid,
+  integer,
   varchar,
   text,
   timestamp,
@@ -71,6 +72,20 @@ export const whatsappInboundMessages =
           length: 200,
         },
       ),
+
+      attemptCount: integer("attempt_count")
+        .default(0)
+        .notNull(),
+
+      nextAttemptAt: timestamp("next_attempt_at", {
+        withTimezone: true,
+      })
+        .defaultNow()
+        .notNull(),
+
+      reviewReason: varchar("review_reason", {
+        length: 100,
+      }),
 
       messageType: varchar(
         "message_type",
@@ -148,6 +163,12 @@ export const whatsappInboundMessages =
         table.phoneNumberId,
         table.senderId,
         table.providerTimestamp,
+      ),
+
+      index("whatsapp_inbound_processing_due_idx").on(
+        table.processingStatus,
+        table.nextAttemptAt,
+        table.receivedAt,
       ),
 
       index(
