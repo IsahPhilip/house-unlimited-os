@@ -18,14 +18,14 @@ import {
   lte,
 } from "drizzle-orm";
 
-import { parsePhoneNumberFromString } from "libphonenumber-js";
-
 import {
   crmSchema,
   whatsappSchema,
 } from "@house-unlimited/database";
 
 import { DatabaseService } from "../database/database.service.js";
+import { WhatsAppConversationService } from "./whatsapp-conversation.service.js";
+import { verifiedSenderPhone } from "./whatsapp-identity.js";
 
 const {
   crmContacts,
@@ -62,6 +62,7 @@ export class WhatsAppProcessorService {
   constructor(
     private readonly database: DatabaseService,
     private readonly config: ConfigService,
+    private readonly conversations: WhatsAppConversationService,
   ) {}
 
   private isEnabled(): boolean {
@@ -105,6 +106,8 @@ export class WhatsAppProcessorService {
         .select({
           id: messages.id,
           senderId: messages.senderId,
+          senderIdentityType: messages.senderIdentityType,
+          senderIdentityKey: messages.senderIdentityKey,
           senderName: messages.senderName,
           messageType: messages.messageType,
           textContent: messages.textContent,
@@ -121,9 +124,9 @@ export class WhatsAppProcessorService {
       const [result] = await tx.select({ total: count() }).from(messages).where(condition);
 
       return {
-        items: rows.map(({ wabaId, phoneNumberId, ...message }) => ({
+        items: rows.map(({ wabaId, phoneNumberId, senderIdentityType, senderIdentityKey, ...message }) => ({
           ...message,
-          senderPhone: this.normalizePhone(message.senderId),
+          senderPhone: verifiedSenderPhone({ ...message, senderIdentityType, senderIdentityKey }),
           canRetry: this.canRetry({ wabaId, phoneNumberId }),
         })),
         total: result.total,
@@ -162,7 +165,7 @@ export class WhatsAppProcessorService {
 
         if (!match) throw new NotFoundException("Lead not found");
 
-        const senderPhone = this.normalizePhone(message.senderId);
+        const senderPhone = verifiedSenderPhone(message);
         if (senderPhone && senderPhone !== match.phone) {
           throw new ConflictException("The lead contact must have the sender’s phone number");
         }
@@ -234,26 +237,6 @@ export class WhatsAppProcessorService {
     }
   }
 
-  private normalizePhone(
-    senderId: string,
-  ): string | null {
-    const digits = senderId.trim().replace(/^\+/, "");
-
-    if (!/^[1-9]\d{5,14}$/.test(digits)) {
-      return null;
-    }
-
-    const phone = parsePhoneNumberFromString(
-      `+${digits}`,
-    );
-
-    if (!phone?.isValid()) {
-      return null;
-    }
-
-    return phone.number;
-  }
-
   private async processMessage(
     messageId: string,
   ): Promise<void> {
@@ -296,9 +279,7 @@ export class WhatsAppProcessorService {
         return;
       }
 
-      const phone = this.normalizePhone(
-        message.senderId,
-      );
+      const phone = verifiedSenderPhone(message);
 
       if (!phone) {
         await this.markForReview(
@@ -315,6 +296,7 @@ export class WhatsAppProcessorService {
         phone,
         message.senderName,
       );
+      await this.conversations.associateVerifiedContact(tx, message.conversationId, contact);
 
       const activeLeads = await tx
         .select()

@@ -28,6 +28,8 @@ import {
   inboundMessageSchema,
   mediaSchema,
 } from "./whatsapp.validation.js";
+import { associationFields, WhatsAppConversationService } from "./whatsapp-conversation.service.js";
+import { identifyWebhookSender } from "./whatsapp-identity.js";
 
 const M =
   whatsappSchema.whatsappInboundMessages;
@@ -40,6 +42,7 @@ export class WhatsAppService {
   constructor(
     private readonly config: ConfigService,
     private readonly database: DatabaseService,
+    private readonly conversations: WhatsAppConversationService,
   ) {}
 
   // ======================================
@@ -293,12 +296,7 @@ export class WhatsAppService {
           const message =
             parsedMessage.data;
 
-          const contact =
-            value.contacts?.find(
-              (item) =>
-                item.wa_id ===
-                message.from,
-            );
+          const sender = identifyWebhookSender(message, value.contacts);
 
           const media =
             mediaSchema.safeParse(
@@ -329,14 +327,7 @@ export class WhatsAppService {
             phoneNumberId:
               allowedPhoneNumberId,
 
-            senderId:
-              message.from,
-
-            senderName:
-              contact?.profile
-                ?.name
-                ?.slice(0, 200) ??
-              null,
+            ...sender,
 
             messageType:
               message.type,
@@ -372,30 +363,28 @@ export class WhatsAppService {
       };
     }
 
-    // Persist messages before acknowledging
-    // the webhook. Unique constraints
-    // prevent duplicate provider IDs.
+    const compare = (left: string, right: string) => left < right ? -1 : Number(left > right);
+    // Use a consistent lock order for overlapping deliveries.
+    items.sort((left, right) => compare(left.providerMessageId, right.providerMessageId));
 
-    const inserted =
-      await this.database.db
-        .insert(M)
+    const accepted = await this.database.db.transaction(async (tx) => {
+      const inserted = await tx.insert(M)
         .values(items)
-        .onConflictDoNothing({
-          target: [
-            M.phoneNumberId,
-            M.providerMessageId,
-          ],
-        })
-        .returning({
-          id: M.id,
-        });
+        .onConflictDoNothing({ target: [M.phoneNumberId, M.providerMessageId] })
+        .returning(associationFields);
+
+      inserted.sort((left, right) =>
+        compare(left.senderIdentityType ?? "", right.senderIdentityType ?? "") ||
+        compare(left.senderIdentityKey ?? "", right.senderIdentityKey ?? ""));
+      for (const message of inserted) {
+        await this.conversations.associateMessage(tx, message);
+      }
+      return inserted.length;
+    });
 
     return {
-      accepted: inserted.length,
-
-      duplicates:
-        items.length -
-        inserted.length,
+      accepted,
+      duplicates: items.length - accepted,
     };
   }
 }

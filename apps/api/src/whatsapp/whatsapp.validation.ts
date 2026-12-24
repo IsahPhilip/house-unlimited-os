@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+const senderField = z.string().max(255).nullish();
+
 export const webhookEnvelopeSchema =
   z.object({
     object: z.string(),
@@ -36,13 +38,15 @@ export const webhookValueSchema =
     contacts: z
       .array(
         z.object({
-          wa_id:
-            z.string().optional(),
+          wa_id: senderField,
+          user_id: senderField,
+          parent_user_id: senderField,
 
           profile: z
             .object({
               name:
                 z.string().optional(),
+              username: senderField,
             })
             .optional(),
         }),
@@ -77,10 +81,9 @@ const referralSchema = z.object({
 export const inboundMessageSchema =
   z
     .object({
-      from: z
-        .string()
-        .min(1)
-        .max(255),
+      from: senderField,
+      from_user_id: senderField,
+      from_parent_user_id: senderField,
 
       id: z
         .string()

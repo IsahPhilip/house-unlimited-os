@@ -1,7 +1,10 @@
+import { execFile } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import type { INestApplication } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { SchedulerRegistry } from '@nestjs/schedule';
 import { Test } from '@nestjs/testing';
 import {
@@ -10,12 +13,13 @@ import {
   sql,
   whatsappSchema,
 } from '@house-unlimited/database';
-import { eq } from 'drizzle-orm';
+import { count, eq, inArray } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import request from 'supertest';
 
 import { AuthService } from '../dist/auth/auth.service.js';
 import { configureHttp } from '../dist/config/http.js';
+import { WhatsAppConversationService } from '../dist/whatsapp/whatsapp-conversation.service.js';
 import { WhatsAppProcessorService } from '../dist/whatsapp/whatsapp-processor.service.js';
 
 const migrationsFolder = fileURLToPath(
@@ -26,16 +30,22 @@ const appSecret = randomBytes(24).toString('hex');
 const password = randomBytes(20).toString('hex');
 const wabaId = '12345678';
 const phoneNumberId = '87654321';
-const { whatsappInboundMessages: inbound } = whatsappSchema;
+const {
+  whatsappInboundMessages: inbound,
+  whatsappConversations: conversations,
+  whatsappMessageReads: reads,
+} = whatsappSchema;
 const { crmContacts, crmLeadActivities, crmLeads } = crmSchema;
 
 describe('Workspace API', () => {
   let app: INestApplication;
   let adminDb: ReturnType<typeof createDatabase>;
   let testDb: ReturnType<typeof createDatabase>;
+  let testDatabaseUrl: string;
   let processor: WhatsAppProcessorService;
   let managerCookie: string;
   let agentCookie: string;
+  let agentId: string;
   let managerId: string;
   const databaseName = `house_unlimited_test_${randomBytes(8).toString('hex')}`;
   let databaseCreated = false;
@@ -56,7 +66,8 @@ describe('Workspace API', () => {
     databaseCreated = true;
     const testUrl = new URL(adminUrl);
     testUrl.pathname = `/${databaseName}`;
-    testDb = createDatabase(testUrl.href);
+    testDatabaseUrl = testUrl.href;
+    testDb = createDatabase(testDatabaseUrl);
     await migrate(testDb.db, { migrationsFolder });
 
     vi.stubEnv('NODE_ENV', 'test');
@@ -87,7 +98,9 @@ describe('Workspace API', () => {
     const manager = await createStaff('sales_manager');
     managerCookie = manager.cookie;
     managerId = manager.id;
-    agentCookie = (await createStaff('sales_executive')).cookie;
+    const agent = await createStaff('sales_executive');
+    agentCookie = agent.cookie;
+    agentId = agent.id;
   }, 30_000);
 
   afterAll(async () => {
@@ -192,7 +205,9 @@ describe('Workspace API', () => {
           status: 'verified',
         }),
       ]);
-      expect(results.map(({ status }) => status).sort((a, b) => a - b)).toEqual([200, 409]);
+      expect(results.map(({ status }) => status).sort((a, b) => a - b)).toEqual(
+        [200, 409],
+      );
       const listed = await operation(
         'get',
         '/payments?status=verified',
@@ -431,23 +446,40 @@ describe('Workspace API', () => {
 
   function sendWhatsApp(
     id: string,
-    from: string,
+    from: string | undefined,
     type = 'text',
     when = 1_750_000_000,
+    options: {
+      phoneNumberId?: string;
+      wabaId?: string;
+      bsuid?: string;
+      parentBsuid?: string;
+      contacts?: Array<{
+        wa_id?: string;
+        user_id?: string;
+        parent_user_id?: string;
+        profile: { name: string; username?: string };
+      }>;
+    } = {},
   ) {
     const body = JSON.stringify({
       object: 'whatsapp_business_account',
       entry: [
         {
-          id: wabaId,
+          id: options.wabaId ?? wabaId,
           changes: [
             {
               field: 'messages',
               value: {
-                metadata: { phone_number_id: phoneNumberId },
+                metadata: {
+                  phone_number_id: options.phoneNumberId ?? phoneNumberId,
+                },
+                contacts: options.contacts,
                 messages: [
                   {
                     from,
+                    from_user_id: options.bsuid,
+                    from_parent_user_id: options.parentBsuid,
                     id,
                     timestamp: String(when),
                     type,
@@ -514,15 +546,33 @@ describe('Workspace API', () => {
     await sendWhatsApp('invalid-signature', '12025550103')
       .set('x-hub-signature-256', `sha256=${'0'.repeat(64)}`)
       .expect(403);
-    await sendWhatsApp('first', '12025550103', 'text', 1_750_000_010).expect(
-      200,
-      { accepted: 1, duplicates: 0 },
-    );
+    await Promise.all([
+      sendWhatsApp('first', '12025550103', 'text', 1_750_000_010).expect(200, {
+        accepted: 1,
+        duplicates: 0,
+      }),
+      sendWhatsApp('second', '12025550103').expect(200, {
+        accepted: 1,
+        duplicates: 0,
+      }),
+    ]);
     await sendWhatsApp('first', '12025550103').expect(200, {
       accepted: 0,
       duplicates: 1,
     });
-    await sendWhatsApp('second', '12025550103').expect(200);
+    const thread = await testDb.db
+      .select()
+      .from(conversations)
+      .where(eq(conversations.senderIdentityKey, '+12025550103'));
+    expect(thread).toHaveLength(1);
+    const messages = await testDb.db
+      .select()
+      .from(inbound)
+      .where(eq(inbound.conversationId, thread[0].id));
+    expect(messages.map(({ providerMessageId }) => providerMessageId)).toEqual(
+      expect.arrayContaining(['first', 'second']),
+    );
+    expect(messages).toHaveLength(2);
 
     await Promise.all([
       processor.processPendingMessages(),
@@ -537,6 +587,11 @@ describe('Workspace API', () => {
       .where(eq(crmContacts.phoneE164, '+12025550103'));
     expect(leads).toHaveLength(1);
     const [entry] = leads;
+    const [updatedThread] = await testDb.db
+      .select()
+      .from(conversations)
+      .where(eq(conversations.id, thread[0].id));
+    expect(updatedThread.contactId).toBe(entry.lead.contactId);
     expect(entry.lead.assignedTo).toBeNull();
     expect(entry.lead.lastContactedAt?.getTime()).toBe(1_750_000_010_000);
     const activities = await testDb.db
@@ -664,5 +719,348 @@ describe('Workspace API', () => {
       );
       await testDb.db.execute(sql`DROP FUNCTION test_fail_activity()`);
     }
+  });
+
+  describe('WhatsApp conversations', () => {
+    it('creates a thread for a new sender and keeps newer timestamps and names', async () => {
+      const sender = '12025550140';
+      const latest = 1_750_000_600;
+      await sendWhatsApp('thread-newer', sender, 'text', latest, {
+        contacts: [{ wa_id: sender, profile: { name: 'New profile' } }],
+      }).expect(200, { accepted: 1, duplicates: 0 });
+      const [first] = await testDb.db
+        .select()
+        .from(inbound)
+        .where(eq(inbound.providerMessageId, 'thread-newer'));
+      expect(first.conversationId).toBeTruthy();
+
+      await sendWhatsApp('thread-older', `+${sender}`, 'text', latest - 60, {
+        contacts: [{ wa_id: sender, profile: { name: 'Older profile' } }],
+      }).expect(200, { accepted: 1, duplicates: 0 });
+      const [older] = await testDb.db
+        .select()
+        .from(inbound)
+        .where(eq(inbound.providerMessageId, 'thread-older'));
+      expect(older.conversationId).toBe(first.conversationId);
+      const [conversation] = await testDb.db
+        .select()
+        .from(conversations)
+        .where(eq(conversations.id, first.conversationId!));
+      expect(conversation).toMatchObject({
+        lastMessageAt: new Date(latest * 1000),
+        senderName: 'New profile',
+      });
+    });
+
+    it('takes deliveries only for the allowlisted account and number and separates receiving numbers', async () => {
+      const sender = '12025550141';
+      const secondNumber = '87654322';
+      await sendWhatsApp('out-of-scope-waba', sender, 'text', undefined, {
+        wabaId: '11122233',
+      }).expect(200, { accepted: 0, duplicates: 0 });
+      await sendWhatsApp('second-number', sender, 'text', undefined, {
+        phoneNumberId: secondNumber,
+      }).expect(200, { accepted: 0, duplicates: 0 });
+      await sendWhatsApp('first-number', sender).expect(200, {
+        accepted: 1,
+        duplicates: 0,
+      });
+
+      const config = app.get(ConfigService);
+      try {
+        config.set('WHATSAPP_PHONE_NUMBER_ID', secondNumber);
+        await sendWhatsApp('second-number', sender, 'text', undefined, {
+          phoneNumberId: secondNumber,
+        }).expect(200, { accepted: 1, duplicates: 0 });
+      } finally {
+        config.set('WHATSAPP_PHONE_NUMBER_ID', phoneNumberId);
+      }
+
+      const rows = await testDb.db
+        .select()
+        .from(conversations)
+        .where(eq(conversations.senderIdentityKey, `+${sender}`));
+      expect(rows.map((row) => row.phoneNumberId)).toEqual(
+        expect.arrayContaining([phoneNumberId, secondNumber]),
+      );
+      expect(rows).toHaveLength(2);
+    });
+
+    it('retains prior CRM lead associations and lets a reviewed thread span several leads', async () => {
+      const sender = '12025550142';
+      const firstLead = await createLead(managerCookie, `+${sender}`);
+      await sendWhatsApp('returning-prospect', sender).expect(200);
+      await processor.processPendingMessages();
+      const [returning] = await testDb.db
+        .select()
+        .from(inbound)
+        .where(eq(inbound.providerMessageId, 'returning-prospect'));
+      expect(returning).toMatchObject({
+        leadId: firstLead,
+        processingStatus: 'processed',
+      });
+
+      const secondLead = await createLead(managerCookie, `+${sender}`);
+      await sendWhatsApp('ambiguous-prospect', sender).expect(200);
+      await processor.processPendingMessages();
+      const [ambiguous] = await testDb.db
+        .select()
+        .from(inbound)
+        .where(eq(inbound.providerMessageId, 'ambiguous-prospect'));
+      expect(ambiguous).toMatchObject({
+        conversationId: returning.conversationId,
+        leadId: null,
+        processingStatus: 'needs_review',
+        reviewReason: 'ambiguous_active_lead',
+      });
+      const queue = await request(app.getHttpServer())
+        .get('/whatsapp-review')
+        .set('Cookie', managerCookie)
+        .expect(200);
+      expect(queue.body.items).toContainEqual(
+        expect.objectContaining({ id: ambiguous.id }),
+      );
+      await review(ambiguous.id, { action: 'link', leadId: secondLead }).expect(
+        204,
+      );
+
+      const messages = await testDb.db
+        .select()
+        .from(inbound)
+        .where(eq(inbound.conversationId, returning.conversationId!));
+      expect(messages.map(({ leadId }) => leadId)).toEqual(
+        expect.arrayContaining([firstLead, secondLead]),
+      );
+    });
+
+    it('preserves BSUID and username data and isolates unverified identities for review', async () => {
+      const sender = '12025550143';
+      const bsuid = 'US.Alpha42';
+      const parentBsuid = 'US.ENT.Parent42';
+      const contacts = [
+        {
+          user_id: 'US.Other42',
+          profile: { name: 'Other person', username: 'wrong_user' },
+        },
+        {
+          user_id: bsuid,
+          parent_user_id: parentBsuid,
+          profile: { name: 'Same name', username: 'correct_user' },
+        },
+      ];
+      await sendWhatsApp('bsuid-only', undefined, 'text', undefined, {
+        bsuid,
+        parentBsuid,
+        contacts,
+      }).expect(200);
+      await sendWhatsApp('bsuid-returning', undefined, 'text', undefined, {
+        bsuid,
+      }).expect(200);
+      await sendWhatsApp('phone-with-bsuid', sender, 'text', undefined, {
+        bsuid,
+      }).expect(200);
+      await sendWhatsApp('identity-missing', undefined, 'text', undefined, {
+        contacts,
+      }).expect(200);
+      await sendWhatsApp('identity-opaque', undefined, 'text', undefined, {
+        bsuid: sender,
+        contacts,
+      }).expect(200);
+
+      const rows = await testDb.db
+        .select()
+        .from(inbound)
+        .where(
+          inArray(inbound.providerMessageId, [
+            'bsuid-only',
+            'bsuid-returning',
+            'phone-with-bsuid',
+            'identity-missing',
+            'identity-opaque',
+          ]),
+        );
+      const byId = new Map(rows.map((row) => [row.providerMessageId, row]));
+      const identified = byId.get('bsuid-only')!;
+      expect(identified).toMatchObject({
+        senderIdentityType: 'bsuid',
+        senderIdentityKey: bsuid,
+        senderBsuid: bsuid,
+        senderParentBsuid: parentBsuid,
+        senderUsername: 'correct_user',
+        senderName: 'Same name',
+        processingStatus: 'needs_review',
+        leadId: null,
+      });
+      expect(byId.get('bsuid-returning')?.conversationId).toBe(
+        identified.conversationId,
+      );
+      expect(byId.get('phone-with-bsuid')?.conversationId).not.toBe(
+        identified.conversationId,
+      );
+      const missing = byId.get('identity-missing')!;
+      const opaque = byId.get('identity-opaque')!;
+      expect(missing).toMatchObject({
+        senderIdentityType: 'unresolved',
+        processingStatus: 'needs_review',
+        senderName: null,
+      });
+      expect(opaque).toMatchObject({
+        senderIdentityType: 'unresolved',
+        senderBsuid: sender,
+        processingStatus: 'needs_review',
+        leadId: null,
+      });
+      expect(
+        new Set([
+          identified.conversationId,
+          missing.conversationId,
+          opaque.conversationId,
+        ]),
+      ).toHaveProperty('size', 3);
+
+      const queue = await request(app.getHttpServer())
+        .get('/whatsapp-review')
+        .set('Cookie', managerCookie)
+        .expect(200);
+      expect(queue.body.items).toContainEqual(
+        expect.objectContaining({ id: opaque.id, senderPhone: null }),
+      );
+    });
+
+    it('backfills legacy rows repeatably while preserving lead history and staff-specific read receipts', async () => {
+      const sender = '12025550144';
+      const leadId = await createLead(managerCookie, `+${sender}`);
+      const base = {
+        wabaId,
+        phoneNumberId,
+        senderId: sender,
+        messageType: 'text',
+      };
+      const timestamp = new Date(1_750_000_700_000);
+      await testDb.db.insert(inbound).values([
+        {
+          ...base,
+          providerMessageId: 'history-first',
+          providerTimestamp: new Date(timestamp.getTime() - 2000),
+          processingStatus: 'processed',
+          leadId,
+        },
+        {
+          ...base,
+          providerMessageId: 'history-second',
+          providerTimestamp: timestamp,
+          processingStatus: 'processed',
+          leadId,
+        },
+        {
+          ...base,
+          providerMessageId: 'history-opaque-first',
+          providerTimestamp: timestamp,
+          senderId: 'opaque-legacy',
+          processingStatus: 'pending',
+        },
+        {
+          ...base,
+          providerMessageId: 'history-opaque-second',
+          providerTimestamp: timestamp,
+          senderId: 'opaque-legacy',
+          processingStatus: 'dismissed',
+        },
+      ]);
+      const [{ total: leadCount }] = await testDb.db
+        .select({ total: count() })
+        .from(crmLeads);
+      const [{ total: activityCount }] = await testDb.db
+        .select({ total: count() })
+        .from(crmLeadActivities);
+
+      const service = app.get(WhatsAppConversationService);
+      expect(await service.backfill(testDb.db)).toMatchObject({
+        processed: 4,
+        unresolved: 2,
+      });
+      const [{ total: conversationCount }] = await testDb.db
+        .select({ total: count() })
+        .from(conversations);
+      const [{ total: inboundCount }] = await testDb.db
+        .select({ total: count() })
+        .from(inbound);
+      const { stdout } = await promisify(execFile)(
+        process.execPath,
+        ['dist/whatsapp/whatsapp-backfill.cli.js'],
+        {
+          env: { ...process.env, DATABASE_URL_DIRECT: testDatabaseUrl },
+        },
+      );
+      expect(JSON.parse(stdout)).toEqual({
+        processed: 0,
+        skipped: inboundCount,
+        unresolved: 0,
+      });
+      expect(await testDb.db.select({ total: count() }).from(crmLeads)).toEqual(
+        [{ total: leadCount }],
+      );
+      expect(
+        await testDb.db.select({ total: count() }).from(crmLeadActivities),
+      ).toEqual([{ total: activityCount }]);
+      expect(
+        await testDb.db.select({ total: count() }).from(conversations),
+      ).toEqual([{ total: conversationCount }]);
+
+      const history = await testDb.db
+        .select()
+        .from(inbound)
+        .where(
+          inArray(inbound.providerMessageId, [
+            'history-first',
+            'history-second',
+            'history-opaque-first',
+            'history-opaque-second',
+          ]),
+        );
+      const byId = new Map(history.map((row) => [row.providerMessageId, row]));
+      const first = byId.get('history-first')!;
+      const second = byId.get('history-second')!;
+      expect(second).toMatchObject({
+        conversationId: first.conversationId,
+        leadId,
+        processingStatus: 'processed',
+        providerTimestamp: timestamp,
+      });
+      const [conversation] = await testDb.db
+        .select()
+        .from(conversations)
+        .where(eq(conversations.id, first.conversationId!));
+      const [lead] = await testDb.db
+        .select()
+        .from(crmLeads)
+        .where(eq(crmLeads.id, leadId));
+      expect(conversation).toMatchObject({
+        lastMessageAt: timestamp,
+        contactId: lead.contactId,
+      });
+      expect(byId.get('history-opaque-first')).toMatchObject({
+        senderIdentityType: 'unresolved',
+        processingStatus: 'needs_review',
+      });
+      expect(byId.get('history-opaque-second')).toMatchObject({
+        senderIdentityType: 'unresolved',
+        processingStatus: 'dismissed',
+      });
+      expect(byId.get('history-opaque-first')?.conversationId).not.toBe(
+        byId.get('history-opaque-second')?.conversationId,
+      );
+
+      const inserted = await testDb.db
+        .insert(reads)
+        .values([
+          { inboundMessageId: first.id, staffUserId: managerId },
+          { inboundMessageId: first.id, staffUserId: managerId },
+          { inboundMessageId: first.id, staffUserId: agentId },
+        ])
+        .onConflictDoNothing()
+        .returning();
+      expect(inserted).toHaveLength(2);
+    });
   });
 });
