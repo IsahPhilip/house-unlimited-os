@@ -22,9 +22,12 @@ import {
 } from "lucide-react";
 
 import SignOutButton from "@/components/auth/sign-out-button";
+import { InboxUnreadBadge, WhatsAppUnreadProvider } from "@/components/whatsapp/inbox-data";
+import { WORKSPACE_SESSION_ENDED, workspaceSessionChannel } from "@/lib/crm";
 
 import {
   formatRole,
+  WHATSAPP_INBOX_HREF,
 } from "@/lib/navigation";
 
 import type {
@@ -62,6 +65,7 @@ export default function WorkspaceShell({
 
   const [menuOpen, setMenuOpen] =
     useState(false);
+  const [sessionEnded, setSessionEnded] = useState(false);
 
   const activeItem = items.find(
     (item) =>
@@ -98,7 +102,32 @@ export default function WorkspaceShell({
       );
   }, []);
 
+  useEffect(() => {
+    const clearSession = () => setSessionEnded(true);
+    const reloadSession = () => {
+      clearSession();
+      window.location.reload();
+    };
+    const revalidateRestoredPage = (event: PageTransitionEvent) => {
+      if (event.persisted) reloadSession();
+    };
+    const channel = workspaceSessionChannel();
+    channel?.addEventListener("message", reloadSession);
+    window.addEventListener(WORKSPACE_SESSION_ENDED, clearSession);
+    window.addEventListener("pageshow", revalidateRestoredPage);
+    return () => {
+      window.removeEventListener(WORKSPACE_SESSION_ENDED, clearSession);
+      window.removeEventListener("pageshow", revalidateRestoredPage);
+      channel?.close();
+    };
+  }, []);
+
+  if (sessionEnded) {
+    return <main className="p-6"><Link href="/login">Sign in to the workspace</Link></main>;
+  }
+
   return (
+    <WhatsAppUnreadProvider enabled={items.some((item) => item.href === WHATSAPP_INBOX_HREF)}>
     <div className="min-h-screen bg-[#F5F5F5] text-[#172E2D]">
 
       {/* Mobile overlay */}
@@ -196,6 +225,7 @@ export default function WorkspaceShell({
                 <span>
                   {item.title}
                 </span>
+                {item.href === WHATSAPP_INBOX_HREF && <InboxUnreadBadge />}
 
               </Link>
             );
@@ -279,5 +309,6 @@ export default function WorkspaceShell({
 
       </div>
     </div>
+    </WhatsAppUnreadProvider>
   );
 }

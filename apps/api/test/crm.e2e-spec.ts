@@ -27,6 +27,7 @@ const migrationsFolder = fileURLToPath(
 );
 const webOrigin = 'http://localhost:3000';
 const appSecret = randomBytes(24).toString('hex');
+const verificationToken = randomBytes(24).toString('hex');
 const password = randomBytes(20).toString('hex');
 const wabaId = '12345678';
 const phoneNumberId = '87654321';
@@ -78,10 +79,7 @@ describe('Workspace API', () => {
     vi.stubEnv('WHATSAPP_WEBHOOK_ENABLED', 'true');
     vi.stubEnv('WHATSAPP_PROCESSOR_ENABLED', 'true');
     vi.stubEnv('WHATSAPP_APP_SECRET', appSecret);
-    vi.stubEnv(
-      'WHATSAPP_WEBHOOK_VERIFY_TOKEN',
-      randomBytes(24).toString('hex'),
-    );
+    vi.stubEnv('WHATSAPP_WEBHOOK_VERIFY_TOKEN', verificationToken);
     vi.stubEnv('WHATSAPP_WABA_ID', wabaId);
     vi.stubEnv('WHATSAPP_PHONE_NUMBER_ID', phoneNumberId);
 
@@ -126,8 +124,9 @@ describe('Workspace API', () => {
       | 'finance_officer'
       | 'site_supervisor'
       | 'hr_officer',
+    suffix = '',
   ) {
-    const email = `${role}@example.test`;
+    const email = `${role}${suffix}@example.test`;
     const { user } = await app.get(AuthService).auth.api.createUser({
       body: { email, name: role, role, password },
     });
@@ -454,6 +453,7 @@ describe('Workspace API', () => {
       wabaId?: string;
       bsuid?: string;
       parentBsuid?: string;
+      content?: string;
       contacts?: Array<{
         wa_id?: string;
         user_id?: string;
@@ -484,7 +484,9 @@ describe('Workspace API', () => {
                     timestamp: String(when),
                     type,
                     ...(type === 'text'
-                      ? { text: { body: 'Property enquiry' } }
+                      ? {
+                          text: { body: options.content ?? 'Property enquiry' },
+                        }
                       : {}),
                   },
                 ],
@@ -519,6 +521,22 @@ describe('Workspace API', () => {
     await request(app.getHttpServer())
       .get('/whatsapp-review')
       .set('Cookie', agentCookie)
+      .expect(403);
+  });
+
+  it('keeps the original public WhatsApp challenge verification', async () => {
+    const challenge = {
+      'hub.mode': 'subscribe',
+      'hub.verify_token': verificationToken,
+      'hub.challenge': 'test-challenge',
+    };
+    await request(app.getHttpServer())
+      .get('/webhooks/whatsapp')
+      .query(challenge)
+      .expect(200, 'test-challenge');
+    await request(app.getHttpServer())
+      .get('/webhooks/whatsapp')
+      .query({ ...challenge, 'hub.verify_token': 'wrong-token' })
       .expect(403);
   });
 
@@ -990,6 +1008,7 @@ describe('Workspace API', () => {
         ['dist/whatsapp/whatsapp-backfill.cli.js'],
         {
           env: { ...process.env, DATABASE_URL_DIRECT: testDatabaseUrl },
+          timeout: 12_000,
         },
       );
       expect(JSON.parse(stdout)).toEqual({
@@ -1061,6 +1080,612 @@ describe('Workspace API', () => {
         .onConflictDoNothing()
         .returning();
       expect(inserted).toHaveLength(2);
+    }, 20_000);
+  });
+
+  describe('WhatsApp inbox APIs', () => {
+    let secondAgent: { id: string; cookie: string };
+    let financeCookie: string;
+    let leadA: string;
+    let leadB: string;
+    let privateLead: string;
+    let messageA: string;
+    let secondMessageA: string;
+    let messageB: string;
+    let privateMessageId: string;
+    let thread: string;
+    let privateThread: string;
+
+    function inbox(
+      method: 'get' | 'post' | 'patch',
+      path: string,
+      cookie = agentCookie,
+    ) {
+      return request(app.getHttpServer())
+        [method](`/whatsapp${path}`)
+        .set('Cookie', cookie)
+        .set('Origin', webOrigin);
+    }
+
+    function assign(id: string, assignedTo: string) {
+      return request(app.getHttpServer())
+        .patch(`/leads/${id}/assign`)
+        .set('Cookie', managerCookie)
+        .set('Origin', webOrigin)
+        .send({ assignedTo })
+        .expect(200);
+    }
+
+    async function seedMessage(
+      providerId: string,
+      phone: string,
+      leadId: string,
+      content: string,
+      receivedAt: string,
+      providerTimestamp?: number,
+    ) {
+      await sendWhatsApp(providerId, phone, 'text', providerTimestamp, {
+        content,
+      }).expect(200);
+      const [row] = await testDb.db
+        .update(inbound)
+        .set({
+          leadId,
+          processingStatus: 'processed',
+          receivedAt: sql`${receivedAt}::timestamptz`,
+        })
+        .where(eq(inbound.providerMessageId, providerId))
+        .returning();
+      return row;
+    }
+
+    beforeAll(async () => {
+      secondAgent = await createStaff('sales_executive', '-inbox');
+      financeCookie = (await createStaff('finance_officer', '-inbox')).cookie;
+      leadA = await createLead(managerCookie, '+12025550150');
+      leadB = await createLead(managerCookie, '+12025550150');
+      privateLead = await createLead(managerCookie, '+12025550151');
+      await assign(leadA, agentId);
+      await assign(leadB, secondAgent.id);
+      await assign(privateLead, secondAgent.id);
+      await request(app.getHttpServer())
+        .patch(`/leads/${leadB}/status`)
+        .set('Cookie', managerCookie)
+        .set('Origin', webOrigin)
+        .send({ status: 'qualified' })
+        .expect(200);
+
+      const a = await seedMessage(
+        'inbox-a',
+        '12025550150',
+        leadA,
+        'Alpha visible first',
+        '2026-01-01T00:00:00.123451Z',
+      );
+      const secondA = await seedMessage(
+        'inbox-second-a',
+        '12025550150',
+        leadA,
+        'Alpha visible newest',
+        '2026-01-01T00:00:00.123452Z',
+      );
+      const b = await seedMessage(
+        'inbox-b',
+        '12025550150',
+        leadB,
+        'Restricted Bravo text',
+        '2026-01-01T00:00:00.123453Z',
+        1_750_000_060,
+      );
+      const privateMessage = await seedMessage(
+        'inbox-private',
+        '12025550151',
+        privateLead,
+        'Private thread',
+        '2026-01-01T00:00:00.123454Z',
+      );
+      thread = a.conversationId!;
+      privateThread = privateMessage.conversationId!;
+      privateMessageId = privateMessage.id;
+      messageA = a.id;
+      secondMessageA = secondA.id;
+      messageB = b.id;
+    }, 25_000);
+
+    it('uses authorized previews, metadata, search, filters and bounded list pagination', async () => {
+      await request(app.getHttpServer())
+        .get('/whatsapp/conversations')
+        .expect(401);
+      await inbox('get', '/conversations/unread-count', financeCookie).expect(
+        403,
+      );
+      await inbox('get', '/conversations?assignedTo=' + secondAgent.id).expect(
+        403,
+      );
+      await inbox('get', '/conversations?unassigned=true').expect(403);
+      await inbox('get', '/conversations?needsReview=true').expect(403);
+      await inbox('get', '/conversations?limit=101').expect(400);
+      const first = await inbox(
+        'get',
+        '/conversations?q=Alpha&assignedToMe=true&unreadOnly=true',
+      )
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      expect(first.body).toMatchObject({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [
+          {
+            id: thread,
+            unreadCount: 2,
+            latestMessagePreview: 'Alpha visible newest',
+            verifiedPhone: '+12025550150',
+            latestMessageAt: new Date(1_750_000_000_000).toISOString(),
+            leads: [
+              expect.objectContaining({
+                id: leadA,
+                assignedTo: expect.objectContaining({ id: agentId }),
+              }),
+            ],
+          },
+        ],
+      });
+      expect(first.body.items[0]).not.toHaveProperty('needsReview');
+      expect(
+        (await inbox('get', '/conversations?q=Bravo').expect(200)).body.total,
+      ).toBe(0);
+      const manager = await inbox(
+        'get',
+        `/conversations?leadStatus=qualified&assignedTo=${secondAgent.id}`,
+        managerCookie,
+      ).expect(200);
+      expect(manager.body.items).toContainEqual(
+        expect.objectContaining({
+          id: thread,
+          latestMessagePreview: 'Restricted Bravo text',
+          unreadCount: 3,
+          latestMessageAt: new Date(1_750_000_060_000).toISOString(),
+        }),
+      );
+      const pageOne = await inbox(
+        'get',
+        '/conversations?limit=1&page=1',
+        secondAgent.cookie,
+      ).expect(200);
+      const pageTwo = await inbox(
+        'get',
+        '/conversations?limit=1&page=2',
+        secondAgent.cookie,
+      ).expect(200);
+      expect(pageOne.body.items[0].id).not.toBe(pageTwo.body.items[0].id);
+    });
+
+    it('uses identical scope for details and chronological cursors without losing microseconds', async () => {
+      const detail = await inbox('get', `/conversations/${thread}`).expect(200);
+      expect(detail.body).toMatchObject({
+        id: thread,
+        contact: { verifiedPhone: '+12025550150' },
+        unreadCount: 2,
+      });
+      expect(detail.body.leads.map((lead: { id: string }) => lead.id)).toEqual([
+        leadA,
+      ]);
+      await inbox('get', `/conversations/${privateThread}`).expect(404);
+      await inbox('get', `/conversations/${privateThread}/messages`).expect(
+        404,
+      );
+      await inbox('get', '/conversations/not-a-uuid').expect(400);
+      const first = await inbox(
+        'get',
+        `/conversations/${thread}/messages?limit=1`,
+      ).expect(200);
+      expect(
+        first.body.items.map((message: { id: string }) => message.id),
+      ).toEqual([secondMessageA]);
+      expect(first.body.items[0]).not.toHaveProperty('providerMessageId');
+      expect(first.body.items[0]).not.toHaveProperty('processingStatus');
+      const next = await inbox(
+        'get',
+        `/conversations/${thread}/messages?limit=1`,
+      )
+        .query({ cursor: first.body.nextCursor })
+        .expect(200);
+      expect(
+        next.body.items.map((message: { id: string }) => message.id),
+      ).toEqual([messageA]);
+      expect(next.body.nextCursor).toBeNull();
+      const both = await inbox(
+        'get',
+        `/conversations/${thread}/messages`,
+      ).expect(200);
+      expect(
+        both.body.items.map((message: { id: string }) => message.id),
+      ).toEqual([messageA, secondMessageA]);
+      const other = await inbox(
+        'get',
+        `/conversations/${thread}/messages`,
+        secondAgent.cookie,
+      ).expect(200);
+      expect(
+        other.body.items.map((message: { id: string }) => message.id),
+      ).toEqual([messageB]);
+      const management = await inbox(
+        'get',
+        `/conversations/${thread}/messages`,
+        managerCookie,
+      ).expect(200);
+      expect(
+        management.body.items.map((message: { id: string }) => message.id),
+      ).toEqual([messageA, secondMessageA, messageB]);
+      await inbox('get', `/conversations/${thread}/messages?cursor=bad`).expect(
+        400,
+      );
+    });
+
+    it('keeps receipts personal and rejects a mixed batch atomically', async () => {
+      const path = `/conversations/${thread}`;
+      const initial = await inbox('get', '/conversations/unread-count').expect(
+        200,
+      );
+      expect(initial.body).not.toHaveProperty('reviewUnreadMessages');
+      expect(initial.body).not.toHaveProperty('unassignedUnreadMessages');
+      await inbox('patch', `${path}/read`)
+        .send({ messageIds: [messageA, messageB] })
+        .expect(404);
+      await inbox('patch', `${path}/read`)
+        .send({ messageIds: [messageA, privateMessageId] })
+        .expect(404);
+      expect(
+        await testDb.db
+          .select()
+          .from(reads)
+          .where(eq(reads.inboundMessageId, messageA)),
+      ).toHaveLength(0);
+      const read = await inbox('patch', `${path}/read`)
+        .send({ messageIds: [messageA, messageA] })
+        .expect(200);
+      expect(read.body.unreadCount).toBe(1);
+      expect(read.body.totals.unreadMessages).toBe(
+        initial.body.unreadMessages - 1,
+      );
+      const management = await inbox(
+        'get',
+        `${path}/messages`,
+        managerCookie,
+      ).expect(200);
+      expect(management.body.items).toContainEqual(
+        expect.objectContaining({ id: messageA, read: false }),
+      );
+      const appended = await seedMessage(
+        'inbox-appended',
+        '12025550150',
+        leadA,
+        'Still unread',
+        '2026-01-01T00:00:00.123455Z',
+      );
+      const repeated = await inbox('patch', `${path}/read`)
+        .send({ messageIds: [messageA] })
+        .expect(200);
+      expect(repeated.body.unreadCount).toBe(2);
+      const history = await inbox('get', `${path}/messages`).expect(200);
+      expect(history.body.items).toContainEqual(
+        expect.objectContaining({ id: appended.id, read: false }),
+      );
+      const receipts = await testDb.db
+        .select()
+        .from(reads)
+        .where(eq(reads.inboundMessageId, messageA));
+      expect(receipts).toEqual([
+        expect.objectContaining({ staffUserId: agentId }),
+      ]);
+      await request(app.getHttpServer())
+        .patch(`/whatsapp${path}/read`)
+        .set('Cookie', agentCookie)
+        .set('Origin', 'http://other.example.test')
+        .send({ messageIds: [secondMessageA] })
+        .expect(403);
+    });
+
+    it('writes internal notes with an author and hides notes for restricted leads', async () => {
+      const notes = `/conversations/${thread}/notes`;
+      await inbox('post', notes)
+        .send({ leadId: leadA, content: '   ' })
+        .expect(400);
+      await inbox('post', notes)
+        .send({ leadId: leadB, content: 'Wrong lead' })
+        .expect(404);
+      const network = vi.spyOn(globalThis, 'fetch');
+      let noteId: string;
+      try {
+        const response = await inbox('post', notes)
+          .send({ leadId: leadA, content: 'Internal Alpha note' })
+          .expect(201);
+        expect(response.body).toMatchObject({
+          conversationId: thread,
+          leadId: leadA,
+          author: { id: agentId },
+        });
+        noteId = response.body.id;
+        expect(network).not.toHaveBeenCalled();
+      } finally {
+        network.mockRestore();
+      }
+      const own = await inbox('get', notes).expect(200);
+      expect(own.body.items).toEqual([
+        expect.objectContaining({ id: noteId, content: 'Internal Alpha note' }),
+      ]);
+      expect(
+        (await inbox('get', notes, secondAgent.cookie).expect(200)).body,
+      ).toMatchObject({ items: [], total: 0 });
+      expect(
+        (await inbox('get', notes, managerCookie).expect(200)).body.total,
+      ).toBe(1);
+      const activity = await request(app.getHttpServer())
+        .get(`/leads/${leadA}/activities`)
+        .set('Cookie', agentCookie)
+        .expect(200);
+      expect(activity.body.items).toContainEqual(
+        expect.objectContaining({
+          activity: expect.objectContaining({ id: noteId, type: 'note' }),
+        }),
+      );
+    });
+
+    it('reapplies lead assignments on every request', async () => {
+      const dashboardBefore = await request(app.getHttpServer())
+        .get('/leads/dashboard')
+        .set('Cookie', agentCookie)
+        .expect(200);
+      expect(dashboardBefore.body.scope).toBe('assigned');
+      await assign(leadA, secondAgent.id);
+      try {
+        await inbox('get', `/conversations/${thread}`).expect(404);
+        await inbox('get', `/conversations/${thread}/notes`).expect(404);
+        const updated = await inbox(
+          'get',
+          `/conversations/${thread}`,
+          secondAgent.cookie,
+        ).expect(200);
+        expect(
+          updated.body.leads.map((lead: { id: string }) => lead.id),
+        ).toEqual(expect.arrayContaining([leadA, leadB]));
+        const dashboardAfter = await request(app.getHttpServer())
+          .get('/leads/dashboard')
+          .set('Cookie', agentCookie)
+          .expect(200);
+        expect(dashboardAfter.body.summary.total).toBe(
+          dashboardBefore.body.summary.total - 1,
+        );
+        expect(dashboardAfter.body.summary.assigned).toBe(
+          dashboardBefore.body.summary.assigned - 1,
+        );
+      } finally {
+        await assign(leadA, agentId);
+      }
+    });
+
+    it('limits review matches and resolves a verified link once with a private audit note', async () => {
+      await sendWhatsApp('inbox-review-link', '12025550150', 'location').expect(
+        200,
+      );
+      await processor.processPendingMessages();
+      const [message] = await testDb.db
+        .select()
+        .from(inbound)
+        .where(eq(inbound.providerMessageId, 'inbox-review-link'));
+      const path = `/review/${message.id}`;
+      await inbox('get', path).expect(403);
+      await inbox('post', `${path}/resolve`)
+        .send({ action: 'link', leadId: leadA, note: 'Denied' })
+        .expect(403);
+      const details = await inbox('get', path, managerCookie).expect(200);
+      expect(details.body).toMatchObject({
+        conversationId: thread,
+        senderIdentityType: 'phone',
+        verifiedPhone: '+12025550150',
+        reviewReason: 'unsupported_or_empty_message',
+        potentialLeads: expect.arrayContaining([
+          expect.objectContaining({ id: leadA }),
+          expect.objectContaining({ id: leadB }),
+        ]),
+      });
+      expect(details.body.potentialLeads).toHaveLength(2);
+      const queue = await inbox(
+        'get',
+        '/review?reason=unsupported_or_empty_message&limit=100',
+        managerCookie,
+      ).expect(200);
+      expect(queue.body.items).toContainEqual(
+        expect.objectContaining({ id: message.id }),
+      );
+      const reviews = await inbox(
+        'get',
+        '/conversations?needsReview=true&unassigned=true&limit=100',
+        managerCookie,
+      ).expect(200);
+      expect(reviews.body.items).toContainEqual(
+        expect.objectContaining({ id: thread, needsReview: true }),
+      );
+      const totals = await inbox(
+        'get',
+        '/conversations/unread-count',
+        managerCookie,
+      ).expect(200);
+      expect(totals.body.reviewUnreadMessages).toBeGreaterThan(0);
+      expect(totals.body.unassignedUnreadMessages).toBeGreaterThan(0);
+      await inbox('post', `${path}/resolve`, managerCookie)
+        .send({ action: 'link', leadId: privateLead, note: 'Mismatched' })
+        .expect(409);
+      const decision = {
+        action: 'link',
+        leadId: leadA,
+        note: 'Verified business conversation',
+      };
+      const results = await Promise.all([
+        inbox('post', `${path}/resolve`, managerCookie).send(decision),
+        inbox('post', `${path}/resolve`, managerCookie).send(decision),
+      ]);
+      expect(results.map(({ status }) => status).sort((a, b) => a - b)).toEqual(
+        [200, 409],
+      );
+      expect(results.find(({ status }) => status === 200)?.body).toMatchObject({
+        message: {
+          id: message.id,
+          leadId: leadA,
+          reviewedBy: managerId,
+          originalReviewReason: 'unsupported_or_empty_message',
+        },
+        lead: { id: leadA, assignedTo: agentId },
+      });
+      const audit = await testDb.db
+        .select()
+        .from(crmLeadActivities)
+        .where(
+          sql`${crmLeadActivities.details}->>'inboundMessageId' = ${message.id}`,
+        );
+      expect(audit).toEqual([
+        expect.objectContaining({
+          type: 'whatsapp_message',
+          performedBy: managerId,
+          details: expect.objectContaining({
+            reviewResolution: expect.objectContaining({
+              note: decision.note,
+              originalReviewReason: 'unsupported_or_empty_message',
+              action: 'link',
+            }),
+          }),
+        }),
+      ]);
+      const response = await request(app.getHttpServer())
+        .get(`/leads/${leadA}/activities`)
+        .set('Cookie', agentCookie)
+        .expect(200);
+      expect(
+        response.body.items.find(
+          (row: { activity: { id: string } }) =>
+            row.activity.id === audit[0].id,
+        ).activity.details,
+      ).not.toHaveProperty('reviewResolution');
+      await inbox('get', path, managerCookie).expect(404);
+    });
+
+    it('rolls back failed lead creation, resolves retries once and protects BSUID-only messages', async () => {
+      await sendWhatsApp('inbox-bsuid-review', undefined, 'text', undefined, {
+        bsuid: 'US.ReviewMissing50',
+      }).expect(200);
+      const [unverified] = await testDb.db
+        .select()
+        .from(inbound)
+        .where(eq(inbound.providerMessageId, 'inbox-bsuid-review'));
+      const bsuid = await inbox(
+        'get',
+        `/review/${unverified.id}`,
+        managerCookie,
+      ).expect(200);
+      expect(bsuid.body).toMatchObject({
+        verifiedPhone: null,
+        potentialLeads: [],
+      });
+      await inbox('post', `/review/${unverified.id}/resolve`, managerCookie)
+        .send({ action: 'link', leadId: leadA, note: 'Has no verified phone' })
+        .expect(409);
+      await review(unverified.id, { action: 'link', leadId: leadA }).expect(
+        409,
+      );
+      await inbox('post', `/review/${unverified.id}/resolve`, managerCookie)
+        .send({ action: 'create_lead', note: 'Has no verified phone' })
+        .expect(409);
+
+      await sendWhatsApp(
+        'inbox-create-rollback',
+        '12025550152',
+        'location',
+      ).expect(200);
+      await processor.processPendingMessages();
+      const [unlinked] = await testDb.db
+        .select()
+        .from(inbound)
+        .where(eq(inbound.providerMessageId, 'inbox-create-rollback'));
+      const path = `/review/${unlinked.id}/resolve`;
+      const decision = {
+        action: 'create_lead',
+        lead: { propertyInterest: 'Verified review prospect' },
+        note: 'Confirmed sender',
+      };
+      await testDb.db.execute(sql`
+        CREATE FUNCTION test_fail_inbox_link() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.type = 'whatsapp_message' THEN RAISE EXCEPTION 'Test-only inbox failure'; END IF;
+          RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER test_fail_inbox_link BEFORE INSERT ON crm_lead_activities
+          FOR EACH ROW EXECUTE FUNCTION test_fail_inbox_link();
+      `);
+      try {
+        const before = await testDb.db
+          .select({ total: count() })
+          .from(crmLeads);
+        await inbox('post', path, managerCookie).send(decision).expect(500, {
+          statusCode: 500,
+          message: 'Unable to complete the WhatsApp inbox request',
+        });
+        expect(
+          await testDb.db.select({ total: count() }).from(crmLeads),
+        ).toEqual(before);
+        const [row] = await testDb.db
+          .select()
+          .from(inbound)
+          .where(eq(inbound.id, unlinked.id));
+        const [thread] = await testDb.db
+          .select()
+          .from(conversations)
+          .where(eq(conversations.id, unlinked.conversationId!));
+        expect(row).toMatchObject({
+          processingStatus: 'needs_review',
+          leadId: null,
+        });
+        expect(thread.contactId).toBeNull();
+        expect(
+          await testDb.db
+            .select()
+            .from(crmContacts)
+            .where(eq(crmContacts.phoneE164, '+12025550152')),
+        ).toHaveLength(0);
+      } finally {
+        await testDb.db.execute(
+          sql`DROP TRIGGER test_fail_inbox_link ON crm_lead_activities`,
+        );
+        await testDb.db.execute(sql`DROP FUNCTION test_fail_inbox_link()`);
+      }
+      const resolved = await Promise.all([
+        inbox('post', path, managerCookie).send(decision),
+        inbox('post', path, managerCookie).send(decision),
+      ]);
+      expect(
+        resolved.map(({ status }) => status).sort((a, b) => a - b),
+      ).toEqual([200, 409]);
+      const created = resolved.find(({ status }) => status === 200)!.body;
+      expect(created.lead).toMatchObject({
+        assignedTo: null,
+        propertyInterest: 'Verified review prospect',
+        status: 'new',
+      });
+      const activities = await testDb.db
+        .select()
+        .from(crmLeadActivities)
+        .where(eq(crmLeadActivities.leadId, created.lead.id));
+      expect(activities.map(({ type }) => type)).toEqual(
+        expect.arrayContaining(['created', 'whatsapp_message']),
+      );
+      expect(activities).toHaveLength(2);
+      expect(
+        await testDb.db
+          .select()
+          .from(crmLeads)
+          .where(eq(crmLeads.propertyInterest, 'Verified review prospect')),
+      ).toHaveLength(1);
     });
   });
 });

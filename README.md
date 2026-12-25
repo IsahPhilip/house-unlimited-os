@@ -33,4 +33,26 @@ The backfill uses the same direct connection setting as migrations. It prints co
 
 Each conversation is scoped to the WhatsApp business account and the receiving phone number. When the webhook provides a valid number in the message's `from` field, the message uses the phone conversation. When the number is missing, an explicit Meta business-scoped user ID can identify a separate conversation. Usernames are display metadata. Messages without a reliable sender key are isolated by provider message ID for review.
 
-When building inbox APIs, filter messages through their CRM lead links and the existing lead read scope. An assigned representative sees only messages linked to a non-archived lead they can read, even if the conversation has other messages. Compute previews, last-message timestamps, and unread counts from the same authorized message set. Restrict unlinked messages and the review queue to staff with `whatsapp:review`. Read receipts are keyed to the signed-in staff user and the visible message. CRM lead assignment remains authoritative.
+The inbox filters messages through their CRM lead links and the existing lead read scope. A representative sees only messages linked to their own non-archived leads. Previews, timestamps, and unread counts use the same authorized message set. Unlinked messages and the review queue require `whatsapp:review`. Read receipts belong to the signed-in staff member and the visible message.
+
+See the [WhatsApp inbox API reference](docs/whatsapp-inbox-api.md) for the Phase 7D.2 endpoints, access rules, pagination, and local test instructions.
+
+## WhatsApp inbox interface
+
+Open **WhatsApp Inbox** in the workspace sidebar. Staff with CRM lead read access can open `/whatsapp` and `/whatsapp/:id`. Authorized managers can open `/whatsapp/review` from the inbox. The sidebar badge refreshes after inbox changes and when the inbox is refreshed. In a conversation, select the messages you’ve read and choose **Mark selected as read**.
+
+Run the frontend checks from the repository root:
+
+```sh
+npm test --workspace house-unlimited-crm
+npm run lint --workspace house-unlimited-crm
+npm run build
+```
+
+For the browser test, use an installed Chromium browser. Set `BROWSER_PATH` if it is outside the usual Chrome, Edge, or Chromium locations.
+
+```sh
+npm run test:browser --workspace house-unlimited-crm
+```
+
+The browser test starts the web app on loopback and uses synthetic API responses. It exercises the same-origin rewrites without a database connection. To use the actual inbox locally, start the API and web workspaces as described above and sign in with an authorized staff account.

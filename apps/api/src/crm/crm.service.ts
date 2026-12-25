@@ -19,6 +19,7 @@ import {
   gte,
   lt,
   inArray,
+  getTableColumns,
   sql,
   type SQL,
 } from "drizzle-orm";
@@ -81,7 +82,7 @@ export class CrmService {
   // RECORD-LEVEL AUTHORIZATION
   // ======================================
 
-  private leadScope(
+  leadScope(
     staff: StaffIdentity,
     mode: "read" | "update",
   ) {
@@ -193,7 +194,7 @@ export class CrmService {
   // FIND OR CREATE A CONTACT
   // ======================================
 
-  private async findOrCreateContact(
+  async findOrCreateContact(
     tx: Transaction,
     input: CreateLeadInput["contact"],
     staff: StaffIdentity,
@@ -284,67 +285,48 @@ export class CrmService {
     input: CreateLeadInput,
     staff: StaffIdentity,
   ) {
-    this.validateBudget(
-      input.budgetMinNgn,
-      input.budgetMaxNgn,
-    );
+    this.validateBudget(input.budgetMinNgn, input.budgetMaxNgn);
+    const { contact: contactInput, ...leadInput } = input;
+    return this.db.transaction(async (tx) => {
+      const contact = await this.findOrCreateContact(tx, contactInput, staff);
+      const lead = await this.createLeadForContact(tx, contact.id, leadInput, staff.id, staff.id);
+      return { lead, contact };
+    });
+  }
 
-    return this.db.transaction(
-      async (tx) => {
-        const {
-          contact: contactInput,
-          initialNote,
-          ...leadFields
-        } = input;
-
-        const contact =
-          await this.findOrCreateContact(
-            tx,
-            contactInput,
-            staff,
-          );
-
-        const [lead] = await tx
-          .insert(L)
-          .values({
-            ...leadFields,
-
-            contactId: contact.id,
-
-            status: "new",
-
-            assignedTo: staff.id,
-            assignedAt: new Date(),
-
-            createdBy: staff.id,
-          })
-          .returning();
-
-        await this.logActivity(tx, {
-          leadId: lead.id,
-          type: "created",
-          description: "Lead created",
-          performedBy: staff.id,
-          details: {
-            assignedTo: staff.id,
-          },
-        });
-
-        if (initialNote) {
-          await this.logActivity(tx, {
-            leadId: lead.id,
-            type: "note",
-            description: initialNote,
-            performedBy: staff.id,
-          });
-        }
-
-        return {
-          lead,
-          contact,
-        };
-      },
-    );
+  async createLeadForContact(
+    tx: Transaction,
+    contactId: string,
+    input: Omit<CreateLeadInput, "contact">,
+    actorId: string,
+    assignedTo: string | null,
+  ) {
+    const { initialNote, ...leadFields } = input;
+    this.validateBudget(leadFields.budgetMinNgn, leadFields.budgetMaxNgn);
+    const [lead] = await tx.insert(L).values({
+      ...leadFields,
+      contactId,
+      status: "new",
+      assignedTo,
+      assignedAt: assignedTo ? new Date() : null,
+      createdBy: actorId,
+    }).returning();
+    await this.logActivity(tx, {
+      leadId: lead.id,
+      type: "created",
+      description: "Lead created",
+      performedBy: actorId,
+      details: { assignedTo },
+    });
+    if (initialNote) {
+      await this.logActivity(tx, {
+        leadId: lead.id,
+        type: "note",
+        description: initialNote,
+        performedBy: actorId,
+      });
+    }
+    return lead;
   }
 
   // ======================================
@@ -753,51 +735,34 @@ export class CrmService {
     input: CreateActivityInput,
     staff: StaffIdentity,
   ) {
-    return this.db.transaction(
-      async (tx) => {
-        await this.lockLead(
-          tx,
-          id,
-          staff,
-        );
+    return this.db.transaction(async (tx) => {
+      await this.lockLead(tx, id, staff);
+      return this.recordActivity(tx, id, input, staff.id);
+    });
+  }
 
-        const [activity] = await tx
-          .insert(A)
-          .values({
-            leadId: id,
-            type: input.type,
-            description: input.description,
-            performedBy: staff.id,
-          })
-          .returning();
-
-        const interactionTypes = [
-          "phone_call",
-          "whatsapp_message",
-          "email",
-          "meeting",
-          "site_inspection",
-        ];
-
-        await tx
-          .update(L)
-          .set({
-            updatedAt: new Date(),
-
-            ...(interactionTypes.includes(
-              input.type,
-            )
-              ? {
-                  lastContactedAt:
-                    new Date(),
-                }
-              : {}),
-          })
-          .where(eq(L.id, id));
-
-        return activity;
-      },
-    );
+  // Callers authorize and lock the lead in this transaction.
+  async recordActivity(
+    tx: Transaction,
+    id: string,
+    input: CreateActivityInput,
+    actorId: string,
+    details?: ActivityInsert["details"],
+  ) {
+    const [activity] = await tx.insert(A).values({
+      leadId: id,
+      type: input.type,
+      description: input.description,
+      performedBy: actorId,
+      details,
+    }).returning();
+    const now = new Date();
+    const interactionTypes = ["phone_call", "whatsapp_message", "email", "meeting", "site_inspection"];
+    await tx.update(L).set({
+      updatedAt: now,
+      ...(interactionTypes.includes(input.type) ? { lastContactedAt: now } : {}),
+    }).where(eq(L.id, id));
+    return activity;
   }
 
   // ======================================
@@ -818,7 +783,12 @@ export class CrmService {
 
     const items = await this.db
       .select({
-        activity: A,
+        activity: {
+          ...getTableColumns(A),
+          details: staff.permissions.includes("whatsapp:review")
+            ? A.details
+            : sql<ActivityInsert["details"]>`${A.details} - 'reviewResolution'`,
+        },
         performedByName: U.name,
       })
       .from(A)

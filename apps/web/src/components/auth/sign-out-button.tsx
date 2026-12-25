@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 
 import { authClient } from "@/lib/auth-client";
+import { notifyWorkspaceSessionChange } from "@/lib/crm";
 
 export default function SignOutButton() {
   const [loading, setLoading] = useState(false);
@@ -24,6 +25,7 @@ export default function SignOutButton() {
         throw new Error("Sign-out failed");
       }
 
+      notifyWorkspaceSessionChange();
       window.location.replace("/login");
     } catch {
       setError(

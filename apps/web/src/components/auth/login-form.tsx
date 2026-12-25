@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 
 import { authClient } from "@/lib/auth-client";
+import { notifyWorkspaceSessionChange } from "@/lib/crm";
 
 export default function LoginForm() {
   const [email, setEmail] = useState("");
@@ -54,6 +55,7 @@ export default function LoginForm() {
         return;
       }
 
+      notifyWorkspaceSessionChange();
       window.location.replace("/dashboard");
     } catch {
       setError(

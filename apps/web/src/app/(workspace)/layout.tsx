@@ -21,6 +21,7 @@ export default async function WorkspaceLayout({
 
   return (
     <WorkspaceShell
+      key={staff.id}
       staff={{
         name: staff.name,
         email: staff.email,

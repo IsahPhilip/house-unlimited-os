@@ -17,6 +17,10 @@ export type NavigationItem = {
   permissions: readonly string[];
 };
 
+export const WHATSAPP_INBOX_HREF = "/whatsapp";
+export const WHATSAPP_INBOX_PERMISSIONS = ["leads:read:assigned", "leads:read:all"] as const;
+export const WHATSAPP_REVIEW_PERMISSIONS = ["whatsapp:review", "leads:read:all", "leads:update:all"] as const;
+
 export const navigationItems: NavigationItem[] = [
   {
     title: "Dashboard",
@@ -38,11 +42,11 @@ export const navigationItems: NavigationItem[] = [
     ],
   },
   {
-    title: "WhatsApp Review",
-    href: "/whatsapp-review",
+    title: "WhatsApp Inbox",
+    href: WHATSAPP_INBOX_HREF,
     icon: "whatsapp",
-    description: "Review inbound WhatsApp messages.",
-    permissions: ["whatsapp:review"],
+    description: "Read WhatsApp conversations and manage CRM follow-ups.",
+    permissions: WHATSAPP_INBOX_PERMISSIONS,
   },
   {
     title: "Finance",

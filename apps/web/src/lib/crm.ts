@@ -261,6 +261,33 @@ export function toWatInput(
     .slice(0, 16);
 }
 
+export const WORKSPACE_SESSION_ENDED = "workspace-session-ended";
+
+export function workspaceSessionChannel() {
+  try {
+    return typeof window.BroadcastChannel === "function"
+      ? new window.BroadcastChannel(WORKSPACE_SESSION_ENDED) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function notifyWorkspaceSessionChange() {
+  window.dispatchEvent(new Event(WORKSPACE_SESSION_ENDED));
+  const channel = workspaceSessionChannel();
+  channel?.postMessage(WORKSPACE_SESSION_ENDED);
+  channel?.close();
+}
+
+export class CrmRequestError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+    this.name = "CrmRequestError";
+  }
+}
+
 export async function crmRequest<T>(
   path: string,
   options: RequestInit = {},
@@ -291,10 +318,14 @@ export async function crmRequest<T>(
     },
   );
 
+  // An aborted request may belong to a workspace or route the user has left.
+  options.signal?.throwIfAborted();
   if (response.status === 401) {
+    notifyWorkspaceSessionChange();
     window.location.replace("/login");
 
-    throw new Error(
+    throw new CrmRequestError(
+      401,
       "Your session has expired.",
     );
   }
@@ -302,6 +333,7 @@ export async function crmRequest<T>(
   const data = await response
     .json()
     .catch(() => null);
+  options.signal?.throwIfAborted();
 
   if (!response.ok) {
     const errorData = data as {
@@ -320,7 +352,8 @@ export async function crmRequest<T>(
         )
         .join("; ");
 
-    throw new Error(
+    throw new CrmRequestError(
+      response.status,
       validationMessage ||
         errorData?.message ||
         "The request could not be completed.",

@@ -26,6 +26,7 @@ import {
 import { DatabaseService } from "../database/database.service.js";
 import { WhatsAppConversationService } from "./whatsapp-conversation.service.js";
 import { verifiedSenderPhone } from "./whatsapp-identity.js";
+import { linkWhatsAppMessage, whatsappLeadAttribution } from "./whatsapp-lead-link.js";
 
 const {
   crmContacts,
@@ -139,7 +140,7 @@ export class WhatsAppProcessorService {
   async reviewMessage(
     id: string,
     reviewer: string,
-    decision: { action: "retry" | "dismiss" } | { action: "link"; leadId: string },
+    decision: { action: "retry" | "dismiss" },
   ) {
     await this.database.db.transaction(async (tx) => {
       const [message] = await tx
@@ -154,25 +155,6 @@ export class WhatsAppProcessorService {
       }
 
       const review = { reviewedBy: reviewer, reviewedAt: new Date() };
-
-      if (decision.action === "link") {
-        const [match] = await tx
-          .select({ lead: crmLeads, phone: crmContacts.phoneE164 })
-          .from(crmLeads)
-          .innerJoin(crmContacts, eq(crmContacts.id, crmLeads.contactId))
-          .where(and(eq(crmLeads.id, decision.leadId), isNull(crmLeads.archivedAt)))
-          .for("update", { of: crmLeads });
-
-        if (!match) throw new NotFoundException("Lead not found");
-
-        const senderPhone = verifiedSenderPhone(message);
-        if (senderPhone && senderPhone !== match.phone) {
-          throw new ConflictException("The lead contact must have the sender’s phone number");
-        }
-
-        await this.linkMessage(tx, message, match.lead, review);
-        return;
-      }
 
       if (decision.action === "retry" && !this.canRetry(message)) {
         throw new ConflictException("Automatic processing is unavailable for this message");
@@ -315,7 +297,7 @@ export class WhatsAppProcessorService {
         .for("update");
 
       const { source, adSourceId } =
-        this.getAttribution(message);
+        whatsappLeadAttribution(message);
 
       let lead: typeof crmLeads.$inferSelect;
 
@@ -394,53 +376,8 @@ export class WhatsAppProcessorService {
         });
       }
 
-      await this.linkMessage(tx, message, lead);
+      await linkWhatsAppMessage(tx, message, lead);
     });
-  }
-
-  private async linkMessage(
-    tx: Transaction,
-    message: InboundMessage,
-    lead: typeof crmLeads.$inferSelect,
-    review?: { reviewedBy: string; reviewedAt: Date },
-  ) {
-    await tx.insert(crmLeadActivities).values({
-      leadId: lead.id,
-      type: "whatsapp_message",
-      description: message.textContent?.trim() || `[${message.messageType} message]`,
-      performedBy: review?.reviewedBy ?? null,
-      details: {
-        inboundMessageId: message.id,
-        providerMessageId: message.providerMessageId,
-        providerTimestamp: message.providerTimestamp.toISOString(),
-        mediaId: message.mediaId,
-      },
-      createdAt: message.providerTimestamp,
-    });
-
-    const latestContact =
-      lead.lastContactedAt && lead.lastContactedAt > message.providerTimestamp
-        ? lead.lastContactedAt
-        : message.providerTimestamp;
-
-    await tx
-      .update(crmLeads)
-      .set({
-        lastContactedAt: latestContact,
-        updatedAt: new Date(),
-      })
-      .where(eq(crmLeads.id, lead.id));
-
-    await tx
-      .update(whatsappInboundMessages)
-      .set({
-        ...review,
-        leadId: lead.id,
-        processingStatus: "processed",
-        processedAt: new Date(),
-        reviewReason: null,
-      })
-      .where(eq(whatsappInboundMessages.id, message.id));
   }
 
   private async findOrCreateContact(
@@ -470,30 +407,6 @@ export class WhatsAppProcessorService {
     }
 
     return contact;
-  }
-
-  private getAttribution(message: InboundMessage): {
-    source: "meta_ads" | "unknown";
-    adSourceId: string | null;
-  } {
-    const referral = message.referral;
-
-    const isAd = referral?.source_type === "ad";
-
-    const rawSourceId = referral?.source_id;
-
-    const adSourceId =
-      isAd &&
-      typeof rawSourceId === "string" &&
-      rawSourceId.trim().length > 0 &&
-      rawSourceId.length <= 255
-        ? rawSourceId.trim()
-        : null;
-
-    return {
-      source: isAd ? "meta_ads" : "unknown",
-      adSourceId,
-    };
   }
 
   private async markForReview(
