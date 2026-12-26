@@ -57,6 +57,20 @@
       "when": 1798210144728,
       "tag": "0007_whatsapp_inbox_sync",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1798290427471,
+      "tag": "0008_whatsapp_outbound",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798293514770,
+      "tag": "0009_staff_profile_settings",
+      "breakpoints": true
     }
   ]
 }

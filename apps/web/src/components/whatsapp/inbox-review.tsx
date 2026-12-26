@@ -1,5 +1,7 @@
 "use client";
 
+import { useWorkspacePreferences } from "@/components/account/workspace-preferences";
+
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
@@ -12,7 +14,7 @@ import {
   secondaryButton,
   StatusBadge,
 } from "@/components/crm/crm-ui";
-import { CrmRequestError, crmRequest, formatDate, label } from "@/lib/crm";
+import { CrmRequestError, crmRequest,  label } from "@/lib/crm";
 import type { Paginated } from "@/lib/crm";
 import { reviewReasons } from "@/lib/whatsapp-inbox";
 import type {
@@ -42,6 +44,7 @@ import {
 const reviewPath = "/whatsapp/review";
 
 export default function InboxReview({ canCreate }: { canCreate: boolean }) {
+  const { format: { dateTime: formatDate } } = useWorkspacePreferences();
   const [page, setPage] = useState(1);
   const [reason, setReason] = useState("");
   const [selected, setSelected] = useState<string>();
@@ -266,6 +269,7 @@ function ReviewDetail({
   onClose: () => void;
   onConflict: (error?: unknown) => void;
 }) {
+  const { format: { dateTime: formatDate } } = useWorkspacePreferences();
   const result = useCrmQuery<ReviewItem>(`${reviewPath}/${id}`, revision, {
     interval: inboxIntervals.review,
   });

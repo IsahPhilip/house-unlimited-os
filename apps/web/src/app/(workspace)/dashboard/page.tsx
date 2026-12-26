@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { getWorkspaceAccount } from "@/lib/account-server";
 
 import {
   ArrowUpRight,
@@ -37,9 +38,10 @@ export default async function DashboardPage() {
       "leads:read:all",
     );
 
-  const result = canReadCrm
-    ? await getServerCrmDashboard()
-    : null;
+  const [result, account] = await Promise.all([
+    canReadCrm ? getServerCrmDashboard() : null,
+    getWorkspaceAccount(),
+  ]);
 
   const modules =
     getVisibleNavigation(
@@ -47,7 +49,8 @@ export default async function DashboardPage() {
     ).filter(
       (item) =>
         item.href !== "/dashboard" &&
-        item.href !== "/profile",
+        item.href !== "/profile" &&
+        item.href !== "/settings",
     );
 
   const firstName = staff.name
@@ -94,6 +97,7 @@ export default async function DashboardPage() {
           {result?.data && (
             <CrmDashboard
               data={result.data}
+              preferences={account?.preferences}
             />
           )}
 

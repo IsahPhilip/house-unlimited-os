@@ -1,5 +1,7 @@
 "use client";
 
+import { useWorkspacePreferences } from "@/components/account/workspace-preferences";
+
 import {
   useState,
   useEffect,
@@ -26,7 +28,6 @@ import {
   PRIORITIES,
   label,
   formatMoney,
-  formatDate,
 } from "@/lib/crm";
 
 import type {
@@ -57,6 +58,7 @@ export default function LeadsList({
   canCreate: boolean;
   initialAssignment: "all" | "unassigned";
 }) {
+  const { format: { dateTime: formatDate } } = useWorkspacePreferences();
   const [draft, setDraft] = useState("");
   const [q, setQ] = useState("");
 

@@ -58,3 +58,10 @@ npm run test:browser --workspace house-unlimited-crm
 ```
 
 The browser suite starts the web app on loopback. Its first test uses synthetic API responses. To also run the signed-webhook workflow against the real API, build the database and API workspaces, then run the same command with `TEST_DATABASE_URL` set in the current shell to a loopback PostgreSQL instance with database creation permissions. The test migrates and drops its own disposable database.
+## WhatsApp controlled replies
+
+Phase 7E.1 adds staff reply queueing, delivery status tracking, and opt-out safeguards. Apply migration `0008_whatsapp_outbound` before starting the updated API. Outbound messaging is disabled by default. See the [outbound setup, API, and verification guide](docs/whatsapp-outbound.md).
+
+## Staff profile and settings
+
+Apply migration `0009_staff_profile_settings` before starting the updated API. Staff can update personal details and photos, manage Better Auth sessions, set workspace display and notification preferences, and export their own account data. Employment details appear when a single HR work email matches the staff sign-in address. Company and WhatsApp administration require the existing staff management permission.

@@ -6,7 +6,7 @@ const apiUrl = (
   "http://localhost:4000"
 ).replace(/\/$/, "");
 
-const monorepoRoot = resolve(__dirname, "../..");
+const monorepoRoot = process.env.HOUSE_BROWSER_MONOREPO_ROOT ?? resolve(__dirname, "../..");
 
 const nextConfig: NextConfig = {
   turbopack: {
@@ -23,6 +23,10 @@ const nextConfig: NextConfig = {
       {
         source: "/api/auth/:path*",
         destination: `${apiUrl}/api/auth/:path*`,
+      },
+      {
+        source: "/api/crm/staff/account/:path*",
+        destination: `${apiUrl}/staff/account/:path*`,
       },
       {
         source: "/api/crm/leads/:path*",

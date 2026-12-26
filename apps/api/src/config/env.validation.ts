@@ -1,3 +1,5 @@
+import { validateOutboundEnv } from "../whatsapp/whatsapp-outbound.config.js";
+
 export function validateEnv(
   config: Record<string, unknown>,
 ) {
@@ -117,6 +119,7 @@ export function validateEnv(
 
   return {
     ...config,
+    ...validateOutboundEnv(config),
     PORT: port,
     WEB_ORIGIN: webOrigin,
   };

@@ -40,6 +40,7 @@ export type StaffIdentity = {
 
 export type StaffRequest = Request & {
   staff?: StaffIdentity;
+  staffSessionId?: string;
 };
 
 @Injectable()
@@ -105,6 +106,7 @@ export class AccessGuard implements CanActivate {
       roles,
       permissions,
     };
+    request.staffSessionId = session.session.id;
 
     // Reject unsafe requests from untrusted origins.
     if (

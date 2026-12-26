@@ -3,10 +3,10 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -86,7 +86,25 @@ async function connect(debugUrl, cleanup) {
 async function startWeb(context, backendPort, port = undefined) {
   port ??= await reservePort();
   const site = `http://127.0.0.1:${port}`;
-  const cwd = fileURLToPath(new URL("../", import.meta.url));
+  const workspace = fileURLToPath(new URL("../", import.meta.url));
+  const root = join(workspace, ".next");
+  await mkdir(root, { recursive: true });
+  const cwd = await mkdtemp(join(root, "workspace-browser-"));
+  // The user's dev server may already own the workspace's dev lock and generated types.
+  await Promise.all(
+    [
+      "src",
+      "public",
+      "tsconfig.json",
+      "next.config.ts",
+      "postcss.config.mjs",
+      "package.json",
+    ]
+      .filter((entry) => existsSync(join(workspace, entry)))
+      .map((entry) =>
+        cp(join(workspace, entry), join(cwd, entry), { recursive: true }),
+      ),
+  );
   const next = spawn(
     process.execPath,
     [
@@ -100,32 +118,51 @@ async function startWeb(context, backendPort, port = undefined) {
     {
       cwd,
       windowsHide: true,
-      stdio: ["ignore", "ignore", "pipe"],
+      stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...process.env,
         API_INTERNAL_URL: `http://127.0.0.1:${backendPort}`,
+        HOUSE_BROWSER_MONOREPO_ROOT: resolve(workspace, "../.."),
         NEXT_TELEMETRY_DISABLED: "1",
       },
     },
   );
-  next.stderr.resume();
-  context.after(() => {
-    if (next.exitCode !== null || next.signalCode !== null) return;
-    if (process.platform === "win32" && next.pid) {
-      try {
-        execFileSync("taskkill.exe", ["/PID", String(next.pid), "/T", "/F"], {
-          windowsHide: true,
-          stdio: "ignore",
-        });
-        return;
-      } catch {
-        // The process may have exited while the test was cleaning up.
+  let log = "";
+  const remember = (chunk) => {
+    log = (log + chunk.toString()).slice(-1600);
+  };
+  next.stdout.on("data", remember);
+  next.stderr.on("data", remember);
+  context.after(async () => {
+    if (next.exitCode === null && next.signalCode === null) {
+      if (process.platform === "win32" && next.pid) {
+        try {
+          execFileSync("taskkill.exe", ["/PID", String(next.pid), "/T", "/F"], {
+            windowsHide: true,
+            stdio: "ignore",
+          });
+        } catch {
+          next.kill();
+        }
+      } else next.kill();
+      if (next.exitCode === null && next.signalCode === null) {
+        await once(next, "exit", { signal: AbortSignal.timeout(4000) }).catch(
+          () => {},
+        );
       }
     }
-    next.kill();
+    const target = await realpath(cwd).catch(() => null);
+    if (
+      target &&
+      dirname(target) === (await realpath(root)) &&
+      basename(target).startsWith("workspace-browser-")
+    ) {
+      await rm(target, { recursive: true, force: true, maxRetries: 5 });
+    }
   });
-  await eventually(
+  const ready = await eventually(
     async () => {
+      if (next.exitCode !== null || next.signalCode !== null) return "exited";
       const response = await fetch(`${site}/login`, {
         signal: AbortSignal.timeout(2000),
       });
@@ -135,6 +172,8 @@ async function startWeb(context, backendPort, port = undefined) {
     "Next.js did not start",
     45000,
   );
+  if (ready === "exited")
+    throw new Error(`Next.js exited before startup. ${log.trim()}`);
   return site;
 }
 
@@ -473,6 +512,34 @@ test(
         "Returning to the first conversation did not load its timeline",
       );
 
+      await text("Service window closes");
+      await set("#wa-reply", "Synthetic WhatsApp reply");
+      await evaluate(`(() => {
+        const button = document.querySelector('form[aria-label="WhatsApp reply"] button[type="submit"]');
+        button.click();
+        button.click();
+      })()`);
+      await text("The service is unavailable. Try again.");
+      assert.equal(state.replyRequests.length, 1);
+      assert.equal(
+        await evaluate("document.querySelector('#wa-reply').value"),
+        "Synthetic WhatsApp reply",
+      );
+      await clickText("Queue reply");
+      await text("Reply queued.");
+      await text("Staff reply · Simulated");
+      assert.equal(state.replyRequests.length, 2);
+      assert.equal(
+        state.replyRequests[0].idempotencyKey,
+        state.replyRequests[1].idempotencyKey,
+      );
+      assert.equal(
+        await evaluate(
+          `!!document.querySelector('[data-message-id="${state.outbound[0].id}"] input')`,
+        ),
+        false,
+      );
+
       await clickText("Add note");
       await set("#wa-note", "Synthetic internal note");
       await clickText("Save internal note");
@@ -540,7 +607,20 @@ test(
       await click('a[aria-label="Back to conversations"]');
       await text("Sample Customer");
 
+      await visit("/profile");
+      await text("Portfolio Manager");
+      assert(
+        await evaluate("document.documentElement.scrollWidth <= innerWidth"),
+      );
+      await visit("/settings");
+      await text("General preferences");
+      assert(
+        await evaluate("document.documentElement.scrollWidth <= innerWidth"),
+      );
+
       await viewport(1440);
+      await visit("/whatsapp");
+      await text("Sample Customer");
       await click('a[href="/whatsapp/review"]');
       await text("Review Customer");
       await eventually(
@@ -599,6 +679,12 @@ test(
       await click(`a[href="/whatsapp/${id.alpha}"]`);
       await selector('button[aria-label="Refresh conversation"]');
       await text("<img src=fixture-untrusted> Viewing enquiry");
+      assert.equal(
+        await evaluate(
+          `!!document.querySelector('form[aria-label="WhatsApp reply"]')`,
+        ),
+        false,
+      );
       state.conversationDenied = true;
       await text("This item is no longer available to you.");
       assert.equal(
@@ -631,7 +717,7 @@ test(
 );
 
 test(
-  "a signed webhook reaches the browser and staff receive live access changes",
+  "staff manage their profile and settings alongside the real WhatsApp inbox",
   {
     timeout: 180000,
     skip:
@@ -644,7 +730,8 @@ test(
       ["127.0.0.1", "localhost", "[::1]"].includes(adminUrl.hostname),
       "Browser integration tests require loopback PostgreSQL.",
     );
-    const { createDatabase, sql } = await import("@house-unlimited/database");
+    const { createDatabase, operationsSchema, sql } =
+      await import("@house-unlimited/database");
     const { migrate } = await import("drizzle-orm/node-postgres/migrator");
     const { NestFactory } = await import("@nestjs/core");
     const databaseName = `house_unlimited_browser_${randomBytes(8).toString("hex")}`;
@@ -693,6 +780,11 @@ test(
       WHATSAPP_WEBHOOK_VERIFY_TOKEN: randomBytes(24).toString("hex"),
       WHATSAPP_WABA_ID: wabaId,
       WHATSAPP_PHONE_NUMBER_ID: phoneNumberId,
+      WHATSAPP_OUTBOUND_ENABLED: "true",
+      WHATSAPP_OUTBOUND_MODE: "mock",
+      WHATSAPP_AUTOMATION_ENABLED: "false",
+      WHATSAPP_GRAPH_API_VERSION: "v24.0",
+      WHATSAPP_TEST_RECIPIENTS: "",
     };
     const prior = Object.fromEntries(
       Object.keys(env).map((name) => [name, process.env[name]]),
@@ -752,6 +844,68 @@ test(
     }
     await login(manager, "manager@example.test");
     await login(agent, "agent@example.test");
+    await database.db.insert(operationsSchema.employees).values({
+      employeeCode: "BROWSER-ACCOUNT",
+      fullName: "Integration Manager",
+      workEmail: "manager@example.test",
+      department: "Portfolio Operations",
+      jobTitle: "Portfolio Manager",
+      hiredOn: "2024-11-19",
+    });
+    await manager.click('summary[aria-label="Account menu"]');
+    await manager.click('details[open] a[href="/profile"]');
+    await manager.text("Portfolio Manager");
+    await manager.text("Portfolio Operations");
+    await manager.clickText("Edit profile");
+    await manager.set('input[name="fullName"]', "Profile Integration Manager");
+    await manager.set('input[name="phone"]', "+12025550180");
+    await manager.clickText("Save changes");
+    await manager.text("Profile updated.");
+    await manager.text("+12025550180");
+    await manager.clickText("Profile photo");
+    await manager.selector('input[name="photo"]');
+    await manager.evaluate(`(async () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 24;
+      const context = canvas.getContext("2d");
+      context.fillStyle = "#005555";
+      context.fillRect(0, 0, 24, 24);
+      const photo = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([photo], "profile-fixture.png", {type:"image/png"}));
+      const input = document.querySelector('input[name="photo"]');
+      input.files = transfer.files;
+      input.dispatchEvent(new Event("change", {bubbles:true}));
+    })()`);
+    await manager.clickText("Save photo");
+    await manager.text("Profile photo updated.");
+    await manager.selector('img[src*="/api/crm/staff/account/avatar"]');
+    await manager.click('summary[aria-label="Account menu"]');
+    await manager.click('details[open] a[href="/settings"]');
+    await manager.set('input[name="displayName"]', "Portfolio Manager");
+    await manager.set('input[name="timezone"]', "Europe/London");
+    await manager.clickText("Save changes");
+    await manager.text("Settings saved.");
+    await manager.click(
+      'nav[aria-label="Settings sections"] a[href="/settings?section=appearance"]',
+    );
+    await manager.click('input[name="theme"][value="dark"]');
+    await manager.clickText("Save changes");
+    await manager.text("Settings saved.");
+    await manager.selector('.workspace-shell[data-theme="dark"]');
+    await manager.visit("/settings?section=security");
+    await manager.text("Current session");
+    await manager.selector('.workspace-shell[data-theme="dark"]');
+    assert.equal(
+      await manager.evaluate(
+        `!!document.querySelector('nav[aria-label="Settings sections"] a[href="/settings?section=admin"]')`,
+      ),
+      false,
+    );
+    await manager.click(
+      'nav[aria-label="Main navigation"] a[href="/whatsapp"]',
+    );
+    await manager.text("No conversations yet");
     const message = "Synthetic live property enquiry";
     const payload = JSON.stringify({
       object: "whatsapp_business_account",
@@ -810,6 +964,20 @@ test(
     await manager.click('input[aria-label="Select unread message 1"]');
     await manager.clickText("Mark selected as read (1)");
     await manager.text("Message marked as read.");
+    await manager.text("Service window closes");
+    await manager.set("#wa-reply", "Browser mock WhatsApp reply");
+    await manager.clickText("Queue reply");
+    await manager.text("Reply queued.");
+    await manager.text("Browser mock WhatsApp reply");
+    await manager.text("Staff reply · Simulated");
+    await eventually(
+      () =>
+        manager.evaluate(
+          `[...document.querySelectorAll('[data-message-id]')].some((item) => item.innerText.includes('Browser mock WhatsApp reply') && item.innerText.includes('Accepted') && !item.querySelector('input'))`,
+        ),
+      "The simulated reply did not update to accepted",
+      25_000,
+    );
     await manager.clickText("Add note");
     await manager.set("#wa-note", "Browser integration staff note");
     await manager.clickText("Save internal note");

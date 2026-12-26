@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -10,17 +10,21 @@ import { Test } from '@nestjs/testing';
 import {
   createDatabase,
   crmSchema,
+  operationsSchema,
   sql,
   whatsappSchema,
 } from '@house-unlimited/database';
 import { count, eq, inArray } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import request from 'supertest';
+import sharp from 'sharp';
 
 import { AuthService } from '../dist/auth/auth.service.js';
 import { configureHttp } from '../dist/config/http.js';
 import { WhatsAppConversationService } from '../dist/whatsapp/whatsapp-conversation.service.js';
 import { WhatsAppProcessorService } from '../dist/whatsapp/whatsapp-processor.service.js';
+import { WhatsAppApiClient } from '../dist/whatsapp/whatsapp-api-client.js';
+import { WhatsAppOutboundProcessor } from '../dist/whatsapp/whatsapp-outbound-processor.service.js';
 
 const migrationsFolder = fileURLToPath(
   new URL('../../../packages/database/drizzle/', import.meta.url),
@@ -35,6 +39,9 @@ const {
   whatsappInboundMessages: inbound,
   whatsappConversations: conversations,
   whatsappMessageReads: reads,
+  whatsappOutboundMessages: outbox,
+  whatsappDeliveryEvents: deliveryEvents,
+  whatsappPreferenceEvents: preferences,
 } = whatsappSchema;
 const { crmContacts, crmLeadActivities, crmLeads } = crmSchema;
 
@@ -82,6 +89,8 @@ describe('Workspace API', () => {
     vi.stubEnv('WHATSAPP_WEBHOOK_VERIFY_TOKEN', verificationToken);
     vi.stubEnv('WHATSAPP_WABA_ID', wabaId);
     vi.stubEnv('WHATSAPP_PHONE_NUMBER_ID', phoneNumberId);
+    vi.stubEnv('WHATSAPP_OUTBOUND_ENABLED', 'true');
+    vi.stubEnv('WHATSAPP_OUTBOUND_MODE', 'mock');
 
     const { AppModule } = await import('../dist/app.module.js');
     const fixture = await Test.createTestingModule({
@@ -91,6 +100,7 @@ describe('Workspace API', () => {
     configureHttp(app);
     await app.init();
     app.get(SchedulerRegistry).deleteCronJob('whatsapp-inbound-processor');
+    app.get(SchedulerRegistry).deleteCronJob('whatsapp-outbound-processor');
     processor = app.get(WhatsAppProcessorService);
 
     const manager = await createStaff('sales_manager');
@@ -1196,7 +1206,9 @@ describe('Workspace API', () => {
           since: baseline.body.notifications.asOf,
         })
         .expect(200);
-      expect(unread.body.notifications.items.map(({ id }) => id)).toEqual(
+      expect(
+        unread.body.notifications.items.map(({ id }: { id: string }) => id),
+      ).toEqual(
         expect.arrayContaining([
           first.body.items[0].id,
           second.body.items[0].id,
@@ -1215,12 +1227,16 @@ describe('Workspace API', () => {
         .expect(201);
       await assign(original.leadId!, agentId);
       const granted = await inbox('get', `${path}/messages`).expect(200);
-      expect(granted.body.items.map(({ content }) => content)).toEqual([
+      expect(
+        granted.body.items.map(({ content }: { content: string }) => content),
+      ).toEqual([
         'Delayed sync enquiry',
         'Original sync enquiry',
         'Recent sync enquiry',
       ]);
-      expect(granted.body.items.every(({ read }) => !read)).toBe(true);
+      expect(
+        granted.body.items.every(({ read }: { read: boolean }) => !read),
+      ).toBe(true);
       const notes = await inbox('get', `${path}/notes`).expect(200);
       expect(notes.body.items).toEqual([
         expect.objectContaining({ content: 'Sync test note' }),
@@ -1242,10 +1258,12 @@ describe('Workspace API', () => {
           known: `${original.id},${other.id}`,
         })
         .expect(200);
-      expect(revoked.body.known.map(({ id }) => id)).toEqual([other.id]);
-      expect(revoked.body.items.map(({ content }) => content)).toEqual([
-        'Still authorized',
+      expect(revoked.body.known.map(({ id }: { id: string }) => id)).toEqual([
+        other.id,
       ]);
+      expect(
+        revoked.body.items.map(({ content }: { content: string }) => content),
+      ).toEqual(['Still authorized']);
       expect(
         (await inbox('get', `${path}/notes`).expect(200)).body.items,
       ).toEqual([]);
@@ -1824,6 +1842,809 @@ describe('Workspace API', () => {
           .from(crmLeads)
           .where(eq(crmLeads.propertyInterest, 'Verified review prospect')),
       ).toHaveLength(1);
+    });
+  });
+
+  describe('WhatsApp outbound safeguards', () => {
+    const now = () => Math.floor(Date.now() / 1000);
+    const send = () => app.get(WhatsAppOutboundProcessor).processPending();
+    const provider = () => app.get(WhatsAppApiClient);
+    const auth = (
+      method: 'get' | 'post' | 'patch',
+      path: string,
+      cookie = managerCookie,
+    ) =>
+      request(app.getHttpServer())
+        [method](path)
+        .set('Origin', webOrigin)
+        .set('Cookie', cookie);
+    const getRow = async (id: string) =>
+      (await testDb.db.select().from(outbox).where(eq(outbox.id, id)))[0];
+    const assign = (leadId: string, assignedTo: string | null) =>
+      auth('patch', `/leads/${leadId}/assign`).send({ assignedTo }).expect(200);
+
+    async function inboundCase(
+      phone: string,
+      when = now() - 1,
+      bsuid?: string,
+    ) {
+      const providerId = `outbound-inbound-${phone}`;
+      await sendWhatsApp(providerId, phone, 'text', when, { bsuid }).expect(
+        200,
+      );
+      await processor.processPendingMessages();
+      const [row] = await testDb.db
+        .select()
+        .from(inbound)
+        .where(eq(inbound.providerMessageId, providerId));
+      expect(row).toMatchObject({ processingStatus: 'processed' });
+      return {
+        phone,
+        threadId: row.conversationId!,
+        leadId: row.leadId!,
+        inboundId: row.id,
+        path: `/whatsapp/conversations/${row.conversationId}`,
+      };
+    }
+
+    function queue(
+      item: Awaited<ReturnType<typeof inboundCase>>,
+      text: string,
+      cookie = managerCookie,
+      key = randomUUID(),
+    ) {
+      return auth('post', `${item.path}/messages`, cookie).send({
+        leadId: item.leadId,
+        text,
+        idempotencyKey: key,
+      });
+    }
+
+    function statusEvent(
+      statuses: object[],
+      account = wabaId,
+      phone = phoneNumberId,
+    ) {
+      const body = JSON.stringify({
+        object: 'whatsapp_business_account',
+        entry: [
+          {
+            id: account,
+            changes: [
+              {
+                field: 'messages',
+                value: { metadata: { phone_number_id: phone }, statuses },
+              },
+            ],
+          },
+        ],
+      });
+      return request(app.getHttpServer())
+        .post('/webhooks/whatsapp')
+        .set('Content-Type', 'application/json')
+        .set(
+          'x-hub-signature-256',
+          `sha256=${createHmac('sha256', appSecret).update(body).digest('hex')}`,
+        )
+        .send(body);
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      const config = app.get(ConfigService);
+      config.set('WHATSAPP_OUTBOUND_MODE', 'mock');
+      config.set('WHATSAPP_TEST_PHONE_NUMBER_ID', '');
+      config.set('WHATSAPP_TEST_RECIPIENTS', '');
+    });
+
+    it('enforces authorization and strict recipient input, deduplicates queued replies, and preserves inbound receipts and polling', async () => {
+      const item = await inboundCase('12025550171');
+      const key = randomUUID();
+      await request(app.getHttpServer())
+        .post(`${item.path}/messages`)
+        .send({})
+        .expect(401);
+      await queue(item, 'Restricted reply', agentCookie).expect(404);
+      await auth('post', `${item.path}/messages`)
+        .send({
+          leadId: item.leadId,
+          text: 'Invalid override',
+          idempotencyKey: key,
+          recipient: '+12025550172',
+        })
+        .expect(400);
+      await auth('get', `${item.path}/messaging-eligibility`)
+        .query({ leadId: item.leadId })
+        .expect(200)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({
+            eligible: true,
+            mode: 'mock',
+            windowExpiresAt: expect.any(String),
+          }),
+        );
+      const history = await auth('get', `${item.path}/messages`).expect(200);
+      const unreadPath = '/whatsapp/conversations/unread-count';
+      const before = (await auth('get', unreadPath).expect(200)).body
+        .unreadMessages;
+      const submissions = await Promise.all([
+        queue(item, 'Same staff reply', managerCookie, key).expect(202),
+        queue(item, 'Same staff reply', managerCookie, key).expect(202),
+      ]);
+      const id = submissions[0].body.id;
+      expect(submissions[1].body).toEqual({
+        id,
+        mode: 'mock',
+        status: 'queued',
+      });
+      await queue(item, 'Conflicting text', managerCookie, key).expect(409);
+      expect(
+        await testDb.db
+          .select()
+          .from(outbox)
+          .where(eq(outbox.idempotencyKey, key)),
+      ).toHaveLength(1);
+      const spy = vi.spyOn(provider(), 'sendText');
+      await Promise.all([send(), send()]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(await getRow(id)).toMatchObject({
+        status: 'accepted',
+        providerMessageId: `mock-${id}`,
+        attemptCount: 1,
+      });
+      await auth(
+        'get',
+        `/whatsapp/outbound-messages/${id}`,
+        agentCookie,
+      ).expect(404);
+      await auth('get', `/whatsapp/outbound-messages/${id}`)
+        .expect(200)
+        .expect(({ body }) => {
+          expect(body).toMatchObject({
+            status: 'accepted',
+            acceptedAt: expect.any(String),
+          });
+          expect(body).not.toHaveProperty('providerMessageId');
+        });
+      const sync = await auth('get', `${item.path}/messages/sync`)
+        .query({
+          cursor: history.body.syncCursor,
+          known: item.inboundId,
+        })
+        .expect(200);
+      expect(sync.body.items).toEqual([
+        expect.objectContaining({
+          id,
+          direction: 'outbound',
+          deliveryStatus: 'accepted',
+          read: true,
+          content: 'Same staff reply',
+        }),
+      ]);
+      const newer = await auth('get', `${item.path}/messages`)
+        .query({ limit: 1 })
+        .expect(200);
+      const older = await auth('get', `${item.path}/messages`)
+        .query({ cursor: newer.body.nextCursor })
+        .expect(200);
+      expect(newer.body.items[0].id).toBe(id);
+      expect(older.body.items[0].id).toBe(item.inboundId);
+      await auth('patch', `${item.path}/read`)
+        .send({ messageIds: [id] })
+        .expect(404);
+      expect(
+        (await auth('get', unreadPath).expect(200)).body.unreadMessages,
+      ).toBe(before);
+    });
+
+    it('blocks missing or expired eligibility and cancels replies on reassignment or expiry before transport', async () => {
+      const old = await inboundCase('12025550172', now() - 90_000);
+      await auth('get', `${old.path}/messaging-eligibility`)
+        .query({ leadId: old.leadId })
+        .expect(200)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({
+            eligible: false,
+            reason: 'service_window_closed',
+          }),
+        );
+      await queue(old, 'Past service window').expect(409);
+      const future = await inboundCase('12025550173', now() + 60 * 60);
+      await queue(future, 'Future timestamps cannot open the window').expect(
+        409,
+      );
+      const valid = await inboundCase('12025550174');
+      const spy = vi.spyOn(provider(), 'sendText');
+      await assign(valid.leadId, agentId);
+      const reassigned = await queue(
+        valid,
+        'Reply before reassignment',
+        agentCookie,
+      ).expect(202);
+      await assign(valid.leadId, managerId);
+      const expired = await queue(valid, 'Reply before window expires').expect(
+        202,
+      );
+      await testDb.db
+        .update(inbound)
+        .set({ providerTimestamp: new Date(Date.now() - 90_000_000) })
+        .where(eq(inbound.id, valid.inboundId));
+      await send();
+      expect(spy).not.toHaveBeenCalled();
+      expect(await getRow(reassigned.body.id)).toMatchObject({
+        status: 'cancelled',
+        errorCode: 'sender_access_changed',
+      });
+      expect(await getRow(expired.body.id)).toMatchObject({
+        status: 'cancelled',
+        errorCode: 'service_window_closed',
+      });
+      await auth('get', `${valid.path}/messages`, agentCookie).expect(404);
+    });
+
+    it('honors inbound and staff opt-outs, flags ambiguous requests, and blocks unverified identities', async () => {
+      const item = await inboundCase('12025550175');
+      const queued = await queue(
+        item,
+        'A reply that was queued before STOP',
+      ).expect(202);
+      await sendWhatsApp('outbound-stop', item.phone, 'text', now(), {
+        content: 'STOP!',
+      }).expect(200);
+      await sendWhatsApp('outbound-stop', item.phone, 'text', now(), {
+        content: 'STOP!',
+      }).expect(200);
+      await sendWhatsApp(
+        'outbound-after-stop',
+        item.phone,
+        'text',
+        now(),
+      ).expect(200);
+      const spy = vi.spyOn(provider(), 'sendText');
+      await send();
+      expect(spy).not.toHaveBeenCalled();
+      expect(await getRow(queued.body.id)).toMatchObject({
+        status: 'cancelled',
+        errorCode: 'customer_opted_out',
+      });
+      const optedOut = await testDb.db
+        .select()
+        .from(preferences)
+        .where(eq(preferences.conversationId, item.threadId));
+      expect(optedOut).toEqual([
+        expect.objectContaining({
+          action: 'opt_out',
+          source: 'inbound',
+          purpose: 'all_whatsapp',
+        }),
+      ]);
+      await queue(item, 'An ordinary inbound does not reset opt-out').expect(
+        409,
+      );
+
+      const second = await inboundCase('12025550176');
+      await sendWhatsApp(
+        'outbound-opt-out-ambiguous',
+        second.phone,
+        'text',
+        now(),
+        {
+          content: 'Can I unsubscribe from the other list?',
+        },
+      ).expect(200);
+      await auth('get', `${second.path}/messaging-eligibility`)
+        .query({ leadId: second.leadId })
+        .expect(200)
+        .expect(({ body }) => expect(body.reason).toBe('preference_review'));
+      await auth('post', `${second.path}/opt-out`, agentCookie)
+        .send({ leadId: second.leadId })
+        .expect(404);
+      await auth('post', `${second.path}/opt-out`)
+        .send({ leadId: second.leadId })
+        .expect(200);
+      await auth('patch', `${second.path}/automation`)
+        .send({
+          leadId: second.leadId,
+          state: 'human_handover',
+          reason: 'Staff taking over the enquiry',
+        })
+        .expect(200);
+      const [thread] = await testDb.db
+        .select()
+        .from(conversations)
+        .where(eq(conversations.id, second.threadId));
+      expect(thread).toMatchObject({
+        automationState: 'human_handover',
+        automationChangedBy: managerId,
+      });
+      await queue(second, 'A staff opt-out also prevents replies').expect(409);
+
+      await sendWhatsApp('outbound-unverified', undefined, 'text', now(), {
+        bsuid: 'US.integrationonly',
+      }).expect(200);
+      const [unverified] = await testDb.db
+        .update(inbound)
+        .set({ leadId: second.leadId })
+        .where(eq(inbound.providerMessageId, 'outbound-unverified'))
+        .returning();
+      await auth(
+        'get',
+        `/whatsapp/conversations/${unverified.conversationId}/messaging-eligibility`,
+      )
+        .query({ leadId: second.leadId })
+        .expect(200)
+        .expect(({ body }) => expect(body.reason).toBe('unverified_recipient'));
+      await sendWhatsApp('outbound-bsuid-stop', undefined, 'text', now(), {
+        bsuid: 'US.consentfixture',
+        content: 'STOP',
+      }).expect(200);
+      const linked = await inboundCase(
+        '12025550179',
+        now(),
+        'US.consentfixture',
+      );
+      await auth('get', `${linked.path}/messaging-eligibility`)
+        .query({ leadId: linked.leadId })
+        .expect(200)
+        .expect(({ body }) => expect(body.reason).toBe('customer_opted_out'));
+    });
+
+    it('backs off definitive rate limits, quarantines timeouts and expired claims, and never automatically retries uncertainty', async () => {
+      const item = await inboundCase('12025550177');
+      const queued = await queue(item, 'A safely retryable reply').expect(202);
+      const id = queued.body.id;
+      const spy = vi
+        .spyOn(provider(), 'sendText')
+        .mockResolvedValueOnce({
+          kind: 'retry',
+          errorCode: 'meta_130429',
+          retryAfterMs: 30_000,
+        })
+        .mockResolvedValueOnce({
+          kind: 'accepted',
+          providerMessageId: `mock-${id}`,
+        })
+        .mockResolvedValueOnce({
+          kind: 'unknown',
+          errorCode: 'unconfirmed_provider_response',
+        });
+      const earliest = Date.now() + 30_000;
+      await send();
+      const retry = await getRow(id);
+      expect(retry).toMatchObject({
+        status: 'queued',
+        attemptCount: 1,
+        errorCode: 'meta_130429',
+      });
+      expect(retry.nextAttemptAt.getTime()).toBeGreaterThanOrEqual(earliest);
+      await send();
+      expect(spy).toHaveBeenCalledTimes(1);
+      await testDb.db
+        .update(outbox)
+        .set({ nextAttemptAt: new Date(0) })
+        .where(eq(outbox.id, id));
+      await send();
+      expect(await getRow(id)).toMatchObject({
+        status: 'accepted',
+        attemptCount: 2,
+      });
+      const uncertain = await queue(
+        item,
+        'A reply with uncertain delivery',
+      ).expect(202);
+      await send();
+      await send();
+      expect(await getRow(uncertain.body.id)).toMatchObject({
+        status: 'unknown_delivery',
+        attemptCount: 1,
+      });
+      await queue(item, 'A reply with uncertain delivery').expect(409);
+      const crashed = await queue(item, 'A crashed worker claim').expect(202);
+      await testDb.db
+        .update(outbox)
+        .set({
+          status: 'sending',
+          claimToken: randomUUID(),
+          leaseUntil: new Date(0),
+          attemptCount: 1,
+        })
+        .where(eq(outbox.id, crashed.body.id));
+      await Promise.all([send(), send()]);
+      expect(await getRow(crashed.body.id)).toMatchObject({
+        status: 'unknown_delivery',
+        errorCode: 'claim_expired',
+      });
+      expect(spy).toHaveBeenCalledTimes(3);
+    });
+
+    it('deduplicates signed status events and reconciles early events and uncertain sends within provider scope', async () => {
+      const item = await inboundCase('12025550178');
+      const config = app.get(ConfigService);
+      config.set('WHATSAPP_OUTBOUND_MODE', 'test');
+      config.set('WHATSAPP_TEST_PHONE_NUMBER_ID', phoneNumberId);
+      config.set('WHATSAPP_TEST_RECIPIENTS', '+12025550179');
+      await queue(item, 'Outside the test allowlist').expect(409);
+      config.set('WHATSAPP_TEST_RECIPIENTS', `+${item.phone}`);
+      const id = (
+        await queue(item, 'An allowlisted synthetic test reply').expect(202)
+      ).body.id;
+      const providerMessageId = 'wamid.outbound-early-fixture';
+      const timestamp = now();
+      const delivered = {
+        id: providerMessageId,
+        status: 'delivered',
+        timestamp: String(timestamp),
+        recipient_id: item.phone,
+      };
+      await statusEvent([delivered], '9999').expect(200);
+      await statusEvent([delivered], wabaId, '8888').expect(200);
+      expect(
+        await testDb.db
+          .select()
+          .from(deliveryEvents)
+          .where(eq(deliveryEvents.providerMessageId, providerMessageId)),
+      ).toEqual([]);
+      await statusEvent([delivered, delivered]).expect(200);
+      const [early] = await testDb.db
+        .select()
+        .from(deliveryEvents)
+        .where(eq(deliveryEvents.providerMessageId, providerMessageId));
+      expect(early.outboundMessageId).toBeNull();
+      const spy = vi
+        .spyOn(provider(), 'sendText')
+        .mockResolvedValueOnce({ kind: 'accepted', providerMessageId })
+        .mockResolvedValueOnce({
+          kind: 'unknown',
+          errorCode: 'unconfirmed_provider_response',
+        });
+      await send();
+      expect(await getRow(id)).toMatchObject({
+        status: 'delivered',
+        providerMessageId,
+        acceptedAt: expect.any(Date),
+      });
+      await statusEvent([
+        { ...delivered, status: 'read', timestamp: String(timestamp + 1) },
+        { ...delivered, status: 'sent', timestamp: String(timestamp - 1) },
+        {
+          ...delivered,
+          status: 'failed',
+          errors: [{ code: 131026, message: 'UNSAFE PROVIDER DIAGNOSTIC' }],
+        },
+      ]).expect(200);
+      expect(await getRow(id)).toMatchObject({
+        status: 'read',
+        errorCode: null,
+        failedAt: expect.any(Date),
+      });
+      const events = await testDb.db
+        .select()
+        .from(deliveryEvents)
+        .where(eq(deliveryEvents.providerMessageId, providerMessageId));
+      expect(events).toHaveLength(4);
+      expect(events.every((event) => event.outboundMessageId === id)).toBe(
+        true,
+      );
+      expect(JSON.stringify(events)).not.toContain(
+        'UNSAFE PROVIDER DIAGNOSTIC',
+      );
+
+      const uncertain = (
+        await queue(item, 'A different synthetic test reply').expect(202)
+      ).body.id;
+      await send();
+      expect(await getRow(uncertain)).toMatchObject({
+        status: 'unknown_delivery',
+        providerMessageId: null,
+      });
+      await statusEvent([
+        {
+          ...delivered,
+          id: 'wamid.outbound-callback-fixture',
+          status: 'failed',
+          biz_opaque_callback_data: uncertain,
+          errors: [{ code: 131026 }],
+        },
+      ]).expect(200);
+      expect(await getRow(uncertain)).toMatchObject({
+        status: 'failed',
+        errorCode: 'meta_131026',
+        providerMessageId: 'wamid.outbound-callback-fixture',
+      });
+      await send();
+      expect(spy).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('Staff profile and settings', () => {
+    const path = '/staff/account';
+    const account = (
+      method: 'get' | 'patch' | 'put' | 'delete',
+      route = '',
+      cookie = agentCookie,
+    ) =>
+      request(app.getHttpServer())
+        [method](`${path}${route}`)
+        .set('Cookie', cookie)
+        .set('Origin', webOrigin);
+
+    it('loads real employment and session data, validates edits, and keeps profiles isolated', async () => {
+      const staff = await createStaff('sales_executive', '-profile');
+      await testDb.db.insert(operationsSchema.employees).values({
+        employeeCode: 'TEST-PROFILE',
+        fullName: 'Profile Test Employee',
+        workEmail: 'Sales_Executive-profile@example.test',
+        department: 'Sales',
+        jobTitle: 'Property Adviser',
+        hiredOn: '2025-03-12',
+      });
+      await request(app.getHttpServer()).get(path).expect(401);
+      await account('get', '', staff.cookie)
+        .expect(200)
+        .expect(({ body }) => {
+          expect(body).toMatchObject({
+            email: 'sales_executive-profile@example.test',
+            employment: { employeeCode: 'TEST-PROFILE', department: 'Sales' },
+            roles: ['sales_executive'],
+            lastLoginAt: expect.any(String),
+            createdAt: expect.any(String),
+          });
+          expect(body.activity).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ action: 'signed_in' }),
+            ]),
+          );
+        });
+      await account('patch', '/profile', staff.cookie)
+        .send({ fullName: 'Profile Updated', phone: '', role: 'admin' })
+        .expect(400);
+      await account('patch', '/profile', staff.cookie)
+        .send({ fullName: 'Profile Updated', phone: 'unknown' })
+        .expect(400);
+      await account('patch', '/profile', staff.cookie)
+        .send({ fullName: ' Profile Updated ', phone: '+1 (202) 555-0181' })
+        .expect(200)
+        .expect(({ body }) => {
+          expect(body).toMatchObject({
+            fullName: 'Profile Updated',
+            phone: '+12025550181',
+            roles: ['sales_executive'],
+          });
+          expect(body.activity[0].action).toBe('profile_updated');
+        });
+      await account('get')
+        .expect(200)
+        .expect(({ body }) =>
+          expect(body.fullName).not.toBe('Profile Updated'),
+        );
+      await account('get', '/export', staff.cookie)
+        .expect(200)
+        .expect('Content-Disposition', /attachment/)
+        .expect(({ body }) => {
+          expect(body.profile.fullName).toBe('Profile Updated');
+          expect(body.preferences.timezone).toBe('Africa/Lagos');
+          expect(JSON.stringify(body)).not.toContain('session_token');
+        });
+    });
+
+    it('decodes and re-encodes private photos and rejects spoofed uploads', async () => {
+      const staff = await createStaff('sales_executive', '-avatar');
+      const raster = await sharp({
+        create: { width: 32, height: 24, channels: 3, background: '#005555' },
+      })
+        .png()
+        .toBuffer();
+      await account('put', '/avatar', staff.cookie)
+        .set('Content-Type', 'image/png')
+        .send(Buffer.from('not a PNG'))
+        .expect(400);
+      await account('put', '/avatar', staff.cookie)
+        .set('Content-Type', 'image/jpeg')
+        .send(raster)
+        .expect(400);
+      await account('put', '/avatar', staff.cookie)
+        .set('Content-Type', 'image/png')
+        .send(raster)
+        .expect(200)
+        .expect(({ body }) =>
+          expect(body.avatarVersion).toEqual(expect.any(String)),
+        );
+      await account('get', '/avatar', staff.cookie)
+        .expect(200)
+        .expect('Content-Type', 'image/webp')
+        .expect('Cache-Control', 'private, no-store')
+        .expect('X-Content-Type-Options', 'nosniff');
+      await account('get', '/avatar', managerCookie).expect(404);
+      await account('delete', '/avatar', staff.cookie).expect(200, {
+        avatarVersion: null,
+      });
+      await account('get', '/avatar', staff.cookie).expect(404);
+    });
+
+    it('persists scoped preferences and serves only authorized CRM notices', async () => {
+      const staff = await createStaff('sales_executive', '-settings');
+      const general = {
+        section: 'general',
+        displayName: 'Workspace Name',
+        language: 'en-GB',
+        timezone: 'Europe/London',
+        dateFormat: 'day-first',
+        timeFormat: '12h',
+      };
+      await account('patch', '/preferences', staff.cookie)
+        .send({ ...general, timezone: 'Invalid/Zone' })
+        .expect(400);
+      await account('patch', '/preferences', staff.cookie)
+        .send(general)
+        .expect(200);
+      await account('patch', '/preferences', staff.cookie)
+        .send({ section: 'appearance', theme: 'dark' })
+        .expect(200);
+      await account('patch', '/preferences', staff.cookie)
+        .send({
+          section: 'privacy',
+          showWorkspaceAvatar: false,
+          showSessionNetwork: true,
+        })
+        .expect(200);
+      await account('get', '/workspace', staff.cookie)
+        .expect(200)
+        .expect(({ body }) => {
+          expect(body.preferences).toMatchObject({
+            displayName: general.displayName,
+            timezone: general.timezone,
+            theme: 'dark',
+            showWorkspaceAvatar: false,
+            showSessionNetwork: true,
+          });
+        });
+      await account('get', '/workspace', agentCookie)
+        .expect(200)
+        .expect(({ body }) => expect(body.preferences.theme).toBe('system'));
+
+      const since = new Date(Date.now() - 60_000).toISOString();
+      const created = await createLead(managerCookie, '+12025550181');
+      const restricted = await createLead(managerCookie, '+12025550182');
+      await account('get', '/notifications', staff.cookie)
+        .query({ since })
+        .expect(200)
+        .expect(({ body }) => expect(body.items).toEqual([]));
+      await request(app.getHttpServer())
+        .patch(`/leads/${created}/assign`)
+        .set('Origin', webOrigin)
+        .set('Cookie', managerCookie)
+        .send({ assignedTo: staff.id })
+        .expect(200);
+      await testDb.db
+        .update(crmLeads)
+        .set({ nextFollowUpAt: new Date(Date.now() - 1000) })
+        .where(eq(crmLeads.id, created));
+      await account('get', '/notifications', staff.cookie)
+        .query({ since })
+        .expect(200)
+        .expect(({ body }) => {
+          expect(body.items.map(({ kind }: { kind: string }) => kind)).toEqual([
+            'newLead',
+            'assignment',
+            'followUp',
+          ]);
+          expect(JSON.stringify(body.items)).not.toContain(restricted);
+        });
+      await sendWhatsApp('staff-settings-alert-preference', '12025550181').expect(200);
+      await processor.processPendingMessages();
+      const unread = () => request(app.getHttpServer())
+        .get('/whatsapp/conversations/unread-count')
+        .set('Cookie', staff.cookie)
+        .query({ notifications: 'true', since })
+        .expect(200);
+      await unread().expect(({ body }) => {
+        expect(body.unreadMessages).toBe(1);
+        expect(body.notifications.items).toHaveLength(1);
+      });
+      await account('patch', '/preferences', staff.cookie)
+        .send({
+          section: 'notifications',
+          inApp: false,
+          newLeads: true,
+          whatsapp: false,
+          assignments: true,
+          followUps: true,
+        })
+        .expect(200);
+      await account('get', '/notifications', staff.cookie)
+        .query({ since })
+        .expect(200)
+        .expect(({ body }) => expect(body.items).toEqual([]));
+      await unread().expect(({ body }) => {
+        expect(body.unreadMessages).toBe(1);
+        expect(body.notifications.items).toEqual([]);
+      });
+    });
+
+    it('lists safe own session details and uses Better Auth to revoke sessions and change passwords', async () => {
+      const staff = await createStaff('sales_executive', '-security');
+      const second = await signIn('sales_executive-security@example.test');
+      await account('get', '/sessions', staff.cookie)
+        .expect(200)
+        .expect(({ body }) => {
+          expect(body).toHaveLength(2);
+          expect(
+            body.filter((item: { current: boolean }) => item.current),
+          ).toHaveLength(1);
+          for (const row of body) {
+            expect(row).not.toHaveProperty('token');
+            expect(row).not.toHaveProperty('id');
+            expect(row).not.toHaveProperty('network');
+          }
+        });
+      await request(app.getHttpServer())
+        .post('/api/auth/revoke-other-sessions')
+        .set('Origin', webOrigin)
+        .set('Cookie', staff.cookie)
+        .send({})
+        .expect(200);
+      await account('get', '/sessions', second).expect(401);
+      await account('get', '/sessions', staff.cookie)
+        .expect(200)
+        .expect(({ body }) =>
+          expect(body).toEqual([expect.objectContaining({ current: true })]),
+        );
+      const replacement = randomBytes(20).toString('hex');
+      await request(app.getHttpServer())
+        .post('/api/auth/change-password')
+        .set('Origin', webOrigin)
+        .set('Cookie', staff.cookie)
+        .send({
+          currentPassword: password,
+          newPassword: replacement,
+          revokeOtherSessions: true,
+        })
+        .expect(200);
+      await request(app.getHttpServer())
+        .post('/api/auth/sign-in/email')
+        .set('Origin', webOrigin)
+        .send({
+          email: 'sales_executive-security@example.test',
+          password: replacement,
+        })
+        .expect(200);
+    });
+
+    it('restricts company configuration and returns only safe integration status', async () => {
+      const administrator = await createStaff('admin', '-settings');
+      const company = {
+        name: 'House Unlimited Test',
+        email: 'office@example.test',
+        phone: '',
+        address: 'Test office',
+        website: 'https://example.test',
+      };
+      await account('get', '/admin', managerCookie).expect(403);
+      await account('patch', '/admin/company', managerCookie)
+        .send(company)
+        .expect(403);
+      await account('patch', '/admin/company', administrator.cookie)
+        .send({ ...company, website: 'javascript:alert(1)' })
+        .expect(400);
+      await account('patch', '/admin/company', administrator.cookie)
+        .send(company)
+        .expect(200)
+        .expect(({ body }) => expect(body.name).toBe(company.name));
+      await account('get', '/workspace', agentCookie)
+        .expect(200)
+        .expect(({ body }) => expect(body.companyName).toBe(company.name));
+      await account('get', '/admin', administrator.cookie)
+        .expect(200)
+        .expect(({ body }) => {
+          expect(body.integrations).toEqual({
+            whatsappWebhook: true,
+            whatsappLeadProcessing: true,
+            whatsappOutbound: true,
+            whatsappMode: 'mock',
+            whatsappAutomation: false,
+          });
+          expect(JSON.stringify(body)).not.toContain(appSecret);
+        });
     });
   });
 });

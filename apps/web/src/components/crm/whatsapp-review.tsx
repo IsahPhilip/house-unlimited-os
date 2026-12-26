@@ -1,9 +1,11 @@
 "use client";
 
+import { useWorkspacePreferences } from "@/components/account/workspace-preferences";
+
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 
-import { crmRequest, formatDate } from "@/lib/crm";
+import { crmRequest } from "@/lib/crm";
 import type { LeadRecord, Paginated } from "@/lib/crm";
 import {
   ErrorMessage,
@@ -44,6 +46,7 @@ function LeadPicker({
   disabled: boolean;
   onSelect: (leadId: string) => void;
 }) {
+  const { format: { dateTime: formatDate } } = useWorkspacePreferences();
   const [query, setQuery] = useState(message.senderPhone ?? "");
   const [matches, setMatches] = useState<LeadRecord[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -129,6 +132,7 @@ function LeadPicker({
 }
 
 export default function WhatsAppReview() {
+  const { format: { dateTime: formatDate } } = useWorkspacePreferences();
   const [page, setPage] = useState(1);
   const [revision, setRevision] = useState(0);
   const [data, setData] = useState<Paginated<ReviewMessage> | null>(null);

@@ -9,3 +9,5 @@ export * as crmSchema from "./crm-schema.js";
 export * as whatsappSchema from "./whatsapp-schema.js";
 
 export * as operationsSchema from "./operations-schema.js";
+
+export * as staffSettingsSchema from "./staff-settings-schema.js";

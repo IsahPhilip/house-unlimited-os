@@ -1,5 +1,7 @@
 # WhatsApp inbox API
 
+For controlled replies, message delivery status, and opt-out operations, see the [Phase 7E.1 outbound guide](whatsapp-outbound.md).
+
 The inbox uses the existing Better Auth staff session. Send the session cookie on every request. Mutations also require an `Origin` accepted by the existing access guard. The inbox and review APIs return `Cache-Control: private, no-store`.
 
 Inbox reads and personal receipts require `leads:read:assigned` or `leads:read:all`. The current CRM assignment is authoritative. A representative can read only messages linked to their own non-archived leads, even when several leads share one conversation. Unlinked messages and messages awaiting review are visible in the inbox only with `whatsapp:review`. Dismissed messages are excluded. All previews, matches, counts, and lead summaries derive from the visible messages.

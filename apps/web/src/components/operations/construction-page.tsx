@@ -1,5 +1,7 @@
 "use client";
 
+import { useWorkspacePreferences } from "@/components/account/workspace-preferences";
+
 import { useState } from "react";
 import type { FormEvent } from "react";
 
@@ -14,7 +16,7 @@ import {
 } from "@/components/crm/crm-ui";
 import type { Paginated } from "@/lib/crm";
 import {
-  displayDay,
+
   formText,
   operationsQuery,
   saveOperation,
@@ -45,6 +47,7 @@ export default function ConstructionPage({
   canManage: boolean;
   canReport: boolean;
 }) {
+  const { format: { dateOnly: displayDay } } = useWorkspacePreferences();
   const [q, setQ] = useState("");
   const [page, setPage] = useState(1);
   const [historyPage, setHistoryPage] = useState(1);

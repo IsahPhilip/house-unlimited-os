@@ -14,7 +14,7 @@ import { ArrowLeft, PanelRight, RefreshCw, StickyNote } from "lucide-react";
 import { inputClass, secondaryButton } from "@/components/crm/crm-ui";
 import { label } from "@/lib/crm";
 import { inboxIntervals } from "@/lib/inbox-polling";
-import { conversationsPath } from "@/lib/whatsapp-inbox";
+import { canReplyToLead, conversationsPath } from "@/lib/whatsapp-inbox";
 import type { ConversationDetails } from "@/lib/whatsapp-inbox";
 import { isAccessError, SyncStatus, useCrmQuery } from "./inbox-data";
 import { useInboxWorkspace } from "./inbox-workspace";
@@ -22,6 +22,7 @@ import { Avatar, iconButton, LoadError, LoadingRows } from "./inbox-ui";
 import CustomerDetails from "./customer-details";
 import MessageHistory from "./message-history";
 import InboxNotes from "./inbox-notes";
+import ReplyComposer from "./reply-composer";
 
 export default function InboxThread({ id }: { id: string }) {
   const router = useRouter();
@@ -130,6 +131,8 @@ function ThreadContent({
   const [section, setSection] = useState<"messages" | "notes">("messages");
   const [notesOpened, setNotesOpened] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [replyRevision, setReplyRevision] = useState(0);
+  const { permissions, staffId } = useInboxWorkspace();
   const heading = useRef<HTMLHeadingElement>(null);
   const detailsHeading = useRef<HTMLHeadingElement>(null);
   const detailsToggle = useRef<HTMLButtonElement>(null);
@@ -146,6 +149,8 @@ function ThreadContent({
     () => window.matchMedia(widePanel).matches,
     () => false,
   );
+  const messagesActive =
+    section === "messages" && (!detailsOpen || detailsVisible);
   const name =
     conversation.customerDisplayName ||
     conversation.contact?.name ||
@@ -263,11 +268,22 @@ function ThreadContent({
           <MessageHistory
             key={leadScope}
             conversationId={conversation.id}
-            active={section === "messages" && (!detailsOpen || detailsVisible)}
-            refreshRevision={revision}
+            active={messagesActive}
+            refreshRevision={revision + replyRevision}
             onAccessError={onAccessError}
             onScopeChange={onLeadAccessError}
           />
+          {lead && canReplyToLead(permissions, staffId, lead) && (
+            <ReplyComposer
+              key={lead.id}
+              conversationId={conversation.id}
+              lead={lead}
+              active={messagesActive}
+              revision={revision}
+              onQueued={() => setReplyRevision((value) => value + 1)}
+              onScopeChange={onLeadAccessError}
+            />
+          )}
         </div>
         {notesOpened && (
           <div

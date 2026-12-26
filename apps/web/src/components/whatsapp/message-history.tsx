@@ -1,5 +1,7 @@
 "use client";
 
+import { useWorkspacePreferences } from "@/components/account/workspace-preferences";
+
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronUp, CheckCheck } from "lucide-react";
 
@@ -8,10 +10,11 @@ import {
   primaryButton,
   secondaryButton,
 } from "@/components/crm/crm-ui";
-import { crmRequest, formatDate } from "@/lib/crm";
+import { crmRequest } from "@/lib/crm";
 import { inboxIntervals } from "@/lib/inbox-polling";
 import {
   conversationsPath,
+  deliveryLabels,
   historyPath,
   mergeMessages,
   messageReadIds,
@@ -40,15 +43,6 @@ import {
   useInboxAction,
 } from "./inbox-ui";
 import { useInboxWorkspace } from "./inbox-workspace";
-
-const dayLabel = new Intl.DateTimeFormat("en-NG", {
-  dateStyle: "long",
-  timeZone: "Africa/Lagos",
-});
-const timeLabel = new Intl.DateTimeFormat("en-NG", {
-  timeStyle: "short",
-  timeZone: "Africa/Lagos",
-});
 
 export default function MessageHistory({
   conversationId,
@@ -115,6 +109,7 @@ function LoadedHistory({
   onAccessError: (error: unknown) => void;
   onScopeChange: () => void;
 }) {
+  const { format } = useWorkspacePreferences();
   const [messages, setMessages] = useState(initial.items);
   const [cursor, setCursor] = useState(initial.nextCursor);
   const [selected, setSelected] = useState<ReadonlySet<string>>(
@@ -257,7 +252,7 @@ function LoadedHistory({
         return {
           ...message,
           ...actual,
-          read: actual.readAt !== null,
+          read: message.direction === "outbound" || actual.readAt !== null,
           processingStatus: actual.processingStatus,
         };
       }
@@ -371,11 +366,12 @@ function LoadedHistory({
         ) : (
           <ol className="space-y-3">
             {messages.map((message, index) => {
-              const day = dayLabel.format(new Date(message.providerTimestamp));
+              const outbound = message.direction === "outbound";
+              const day = format.dateOnly(message.providerTimestamp);
               const previous = messages[index - 1];
               const newDay =
                 !previous ||
-                day !== dayLabel.format(new Date(previous.providerTimestamp));
+                day !== format.dateOnly(previous.providerTimestamp);
               return (
                 <li key={message.id} data-message-id={message.id}>
                   {newDay && (
@@ -383,8 +379,10 @@ function LoadedHistory({
                       {day}
                     </p>
                   )}
-                  <article className="flex items-start gap-2">
-                    {!message.read ? (
+                  <article
+                    className={`flex items-start gap-2 ${outbound ? "justify-end" : ""}`}
+                  >
+                    {!outbound && !message.read ? (
                       <label className="mt-3.5 grid size-5 shrink-0 place-items-center">
                         <input
                           type="checkbox"
@@ -406,21 +404,36 @@ function LoadedHistory({
                           }}
                         />
                       </label>
-                    ) : (
+                    ) : !outbound ? (
                       <span aria-hidden="true" className="size-5 shrink-0" />
-                    )}
-                    <div className="min-w-0 max-w-full rounded-lg border border-gray-200 bg-white p-3 shadow-xs sm:max-w-[90%]">
+                    ) : null}
+                    <div
+                      className={`min-w-0 max-w-full rounded-lg border p-3 shadow-xs sm:max-w-[90%] ${outbound ? "border-teal-100 bg-teal-50" : "border-gray-200 bg-white"}`}
+                    >
+                      {outbound && (
+                        <p className="mb-1 text-xs font-semibold text-[#005555]">
+                          {message.origin === "automation"
+                            ? "Automated reply"
+                            : "Staff reply"}
+                          {message.mode === "mock"
+                            ? " · Simulated"
+                            : " · Meta test"}
+                        </p>
+                      )}
                       <MessageContent message={message} />
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-gray-600">
                         <time
                           dateTime={message.providerTimestamp}
-                          title={formatDate(message.providerTimestamp)}
+                          title={format.dateTime(message.providerTimestamp)}
                         >
-                          {timeLabel.format(
-                            new Date(message.providerTimestamp),
-                          )}
+                          {format.timeOnly(message.providerTimestamp)}
                         </time>
-                        {!message.read && (
+                        {outbound && message.deliveryStatus && (
+                          <span className="font-semibold text-[#005555]">
+                            {deliveryLabels[message.deliveryStatus]}
+                          </span>
+                        )}
+                        {!outbound && !message.read && (
                           <span className="font-semibold text-[#005555]">
                             Unread
                           </span>

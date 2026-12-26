@@ -1,12 +1,14 @@
 "use client";
 
+import { useWorkspacePreferences } from "@/components/account/workspace-preferences";
+
 import { useState } from "react";
 import type { FormEvent } from "react";
 
 import { TextField, primaryButton } from "@/components/crm/crm-ui";
 import { label } from "@/lib/crm";
 import {
-  displayDay,
+
   formatNaira,
   formText,
   type Reports,
@@ -42,6 +44,7 @@ export default function ReportsPage({
   initialFrom: string;
   initialTo: string;
 }) {
+  const { format: { dateOnly: displayDay } } = useWorkspacePreferences();
   const [range, setRange] = useState({ from: initialFrom, to: initialTo });
   const [from, setFrom] = useState(initialFrom);
   const [revision, setRevision] = useState(0);

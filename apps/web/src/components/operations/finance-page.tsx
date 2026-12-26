@@ -1,5 +1,7 @@
 "use client";
 
+import { useWorkspacePreferences } from "@/components/account/workspace-preferences";
+
 import { useState } from "react";
 import type { FormEvent } from "react";
 
@@ -14,7 +16,7 @@ import {
 } from "@/components/crm/crm-ui";
 import { label, type Paginated } from "@/lib/crm";
 import {
-  displayDay,
+
   formatNaira,
   formText,
   operationsQuery,
@@ -46,6 +48,7 @@ export default function FinancePage({
   canRecord: boolean;
   canReview: boolean;
 }) {
+  const { format: { dateOnly: displayDay } } = useWorkspacePreferences();
   const [page, setPage] = useState(1);
   const [filter, setFilter] = useState({ q: "", status: "" });
   const [revision, setRevision] = useState(0);

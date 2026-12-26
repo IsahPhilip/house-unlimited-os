@@ -10,6 +10,7 @@ import { CrmModule } from "./crm/crm.module.js";
 import { WhatsAppModule } from "./whatsapp/whatsapp.module.js";
 import { ScheduleModule } from "@nestjs/schedule";
 import { OperationsModule } from "./operations/operations.module.js";
+import { AccountModule } from "./account/account.module.js";
 @Module({
   imports: [
     ConfigModule.forRoot({
@@ -25,6 +26,7 @@ import { OperationsModule } from "./operations/operations.module.js";
     CrmModule,
     WhatsAppModule,
     OperationsModule,
+    AccountModule,
     ScheduleModule.forRoot(),
   ],
   controllers: [AppController],

@@ -56,7 +56,17 @@ export const webhookValueSchema =
     messages: z
       .array(z.unknown())
       .optional(),
+    statuses: z.unknown().optional(),
   });
+
+export const deliveryEventSchema = z.object({
+  id: z.string().min(1).max(512).regex(/^wamid\.[A-Za-z0-9_.=+/-]+$/),
+  status: z.enum(['sent', 'delivered', 'read', 'failed']),
+  timestamp: z.string().regex(/^\d{1,11}$/),
+  recipient_id: z.string().max(255).optional(),
+  biz_opaque_callback_data: z.string().max(512).optional(),
+  errors: z.array(z.object({ code: z.number().int().positive().max(9999999) })).optional(),
+});
 
 const referralSchema = z.object({
   source_url:

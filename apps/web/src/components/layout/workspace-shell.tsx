@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 
 import Image from "next/image";
@@ -17,6 +17,8 @@ import {
   ChartColumn,
   ShieldCheck,
   UserRound,
+  Settings2,
+  ChevronDown,
   Menu,
   X,
 } from "lucide-react";
@@ -24,6 +26,9 @@ import {
 import SignOutButton from "@/components/auth/sign-out-button";
 import { InboxUnreadBadge, WhatsAppUnreadProvider } from "@/components/whatsapp/inbox-data";
 import { WORKSPACE_SESSION_ENDED, workspaceSessionChannel } from "@/lib/crm";
+import { AccountAvatar } from "@/components/account/account-avatar";
+import { useWorkspacePreferences } from "@/components/account/workspace-preferences";
+import { WorkspaceNotifications } from "@/components/account/workspace-notifications";
 
 import {
   formatRole,
@@ -44,6 +49,7 @@ const icons = {
   reports: ChartColumn,
   staff: ShieldCheck,
   profile: UserRound,
+  settings: Settings2,
 };
 
 type WorkspaceShellProps = {
@@ -66,6 +72,11 @@ export default function WorkspaceShell({
   const [menuOpen, setMenuOpen] =
     useState(false);
   const [sessionEnded, setSessionEnded] = useState(false);
+  const userMenu = useRef<HTMLDetailsElement>(null);
+  const { account } = useWorkspacePreferences();
+  const displayName = account.preferences.displayName || account.fullName || staff.name;
+  const avatarVersion = account.preferences.showWorkspaceAvatar ? account.avatarVersion : null;
+  const { inApp, whatsapp, newLeads, assignments, followUps, theme } = account.preferences;
 
   const activeItem = items.find(
     (item) =>
@@ -73,33 +84,37 @@ export default function WorkspaceShell({
       pathname.startsWith(`${item.href}/`),
   );
 
-  const initials = staff.name
-    .trim()
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((part) => part.charAt(0))
-    .join("")
-    .toUpperCase();
-
   useEffect(() => {
     function handleKeyDown(
       event: KeyboardEvent,
     ) {
       if (event.key === "Escape") {
         setMenuOpen(false);
+        const menu = userMenu.current;
+        if (menu?.open) {
+          menu.open = false;
+          menu.querySelector("summary")?.focus();
+        }
       }
+    }
+    function closeOutside(event: PointerEvent) {
+      const menu = userMenu.current;
+      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
     }
 
     window.addEventListener(
       "keydown",
       handleKeyDown,
     );
+    window.addEventListener("pointerdown", closeOutside);
 
-    return () =>
+    return () => {
       window.removeEventListener(
         "keydown",
         handleKeyDown,
       );
+      window.removeEventListener("pointerdown", closeOutside);
+    };
   }, []);
 
   useEffect(() => {
@@ -127,8 +142,11 @@ export default function WorkspaceShell({
   }
 
   return (
-    <WhatsAppUnreadProvider enabled={items.some((item) => item.href === WHATSAPP_INBOX_HREF)}>
-    <div className="min-h-screen bg-[#F5F5F5] text-[#172E2D]">
+    <WhatsAppUnreadProvider enabled={items.some((item) => item.href === WHATSAPP_INBOX_HREF)} notificationsEnabled={inApp && whatsapp}>
+    <div className="workspace-shell min-h-screen" data-theme={theme}>
+      {inApp && (newLeads || assignments || followUps) && items.some((item) => item.href === "/leads") && (
+        <WorkspaceNotifications key={`${newLeads}:${assignments}:${followUps}`} />
+      )}
 
       {/* Mobile overlay */}
 
@@ -167,7 +185,7 @@ export default function WorkspaceShell({
           >
             <Image
               src="/house-unlimited-logo.png"
-              alt="House Unlimited Nigeria"
+              alt={account.companyName}
               width={400}
               height={124}
               priority
@@ -243,13 +261,11 @@ export default function WorkspaceShell({
             className="flex items-center gap-3 rounded-lg p-2 hover:bg-white/10"
           >
 
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/15 text-sm font-semibold">
-              {initials}
-            </div>
+            <AccountAvatar name={displayName} version={avatarVersion} size={40} className="text-sm" />
 
             <div className="min-w-0">
               <p className="truncate text-sm font-medium">
-                {staff.name}
+                {displayName}
               </p>
 
               <p className="truncate text-xs text-white/60">
@@ -289,15 +305,23 @@ export default function WorkspaceShell({
 
           </div>
 
-          <div className="flex items-center gap-4">
-
-            <span className="hidden text-sm text-gray-500 md:block">
-              {staff.name}
-            </span>
-
-            <SignOutButton />
-
-          </div>
+          <details ref={userMenu} className="relative">
+            <summary aria-label="Account menu" className="account-menu-button flex cursor-pointer list-none items-center gap-2.5 rounded-lg px-2 py-1.5 hover:bg-gray-50">
+              <AccountAvatar name={displayName} version={avatarVersion} size={34} className="text-xs" />
+              <span className="hidden max-w-44 truncate text-sm font-semibold sm:block">{displayName}</span>
+              <ChevronDown size={14} aria-hidden="true" />
+            </summary>
+            <div className="account-card absolute right-0 top-full mt-2 w-60 p-2 shadow-lg">
+              <p className="truncate border-b border-gray-200 px-3 py-2 text-xs text-gray-500">{staff.email}</p>
+              <Link href="/profile" className="account-menu-item" onClick={() => { if (userMenu.current) userMenu.current.open = false; }}>
+                <UserRound size={17} aria-hidden="true" /> View profile
+              </Link>
+              <Link href="/settings" className="account-menu-item" onClick={() => { if (userMenu.current) userMenu.current.open = false; }}>
+                <Settings2 size={17} aria-hidden="true" /> Settings
+              </Link>
+              <SignOutButton className="account-menu-item w-full text-left" />
+            </div>
+          </details>
 
         </header>
 

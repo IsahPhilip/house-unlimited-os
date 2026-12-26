@@ -18,7 +18,13 @@ export function configureHttp(app: INestApplication) {
   expressApp.all(/^\/api\/auth(?:\/.*)?$/, toNodeHandler(authService.auth));
 
   expressApp.use(
-    ['/operations', '/whatsapp/conversations', '/whatsapp/review'],
+    [
+      '/operations',
+      '/staff/account',
+      '/whatsapp/conversations',
+      '/whatsapp/review',
+      '/whatsapp/outbound-messages',
+    ],
     (_request, response, next) => {
       response.setHeader('Cache-Control', 'private, no-store');
       next();
@@ -35,6 +41,10 @@ export function configureHttp(app: INestApplication) {
     }),
   );
 
+  expressApp.put(
+    '/staff/account/avatar',
+    express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '2mb', inflate: false }),
+  );
   app.use(express.json());
   app.use(express.urlencoded({ extended: true }));
 }

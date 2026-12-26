@@ -30,6 +30,11 @@ import {
 } from "./whatsapp.validation.js";
 import { associationFields, WhatsAppConversationService } from "./whatsapp-conversation.service.js";
 import { identifyWebhookSender } from "./whatsapp-identity.js";
+import { safeDeliveryError } from "./whatsapp-api-client.js";
+import { WhatsAppDeliveryService } from "./whatsapp-delivery.service.js";
+import { WhatsAppOutboundService } from "./whatsapp-outbound.service.js";
+import { deliveryEventSchema } from "./whatsapp.validation.js";
+import { z } from "zod";
 
 const M =
   whatsappSchema.whatsappInboundMessages;
@@ -43,6 +48,8 @@ export class WhatsAppService {
     private readonly config: ConfigService,
     private readonly database: DatabaseService,
     private readonly conversations: WhatsAppConversationService,
+    private readonly outbound: WhatsAppOutboundService,
+    private readonly delivery: WhatsAppDeliveryService,
   ) {}
 
   // ======================================
@@ -232,6 +239,7 @@ export class WhatsAppService {
       );
 
     const items: NewMessage[] = [];
+    const statuses: Parameters<WhatsAppDeliveryService["receive"]>[0][] = [];
 
     // A webhook can contain multiple entries
     // and multiple messages.
@@ -264,13 +272,6 @@ export class WhatsAppService {
         const value =
           parsedValue.data;
 
-        // Status notifications without
-        // inbound messages are ignored here.
-
-        if (!value.messages?.length) {
-          continue;
-        }
-
         if (
           value.metadata
             ?.phone_number_id !==
@@ -279,8 +280,23 @@ export class WhatsAppService {
           continue;
         }
 
+        if (Array.isArray(value.statuses)) {
+          for (const rawStatus of value.statuses) {
+            const parsedStatus = deliveryEventSchema.safeParse(rawStatus);
+            if (!parsedStatus.success) continue;
+            const status = parsedStatus.data;
+            const callback = z.uuid().safeParse(status.biz_opaque_callback_data);
+            statuses.push({
+              wabaId: entry.id, phoneNumberId: allowedPhoneNumberId, providerMessageId: status.id,
+              status: status.status, providerTimestamp: new Date(Number(status.timestamp) * 1000),
+              callbackId: callback.success ? callback.data : null, recipient: status.recipient_id,
+              ...(status.status === "failed" ? safeDeliveryError(status.errors?.[0]?.code) : {}),
+            });
+          }
+        }
+
         for (
-          const rawMessage of value.messages
+          const rawMessage of value.messages ?? []
         ) {
           const parsedMessage =
             inboundMessageSchema.safeParse(
@@ -357,6 +373,7 @@ export class WhatsAppService {
     }
 
     if (!items.length) {
+      for (const status of statuses) await this.delivery.receive(status);
       return {
         accepted: 0,
         duplicates: 0,
@@ -371,17 +388,23 @@ export class WhatsAppService {
       const inserted = await tx.insert(M)
         .values(items)
         .onConflictDoNothing({ target: [M.phoneNumberId, M.providerMessageId] })
-        .returning(associationFields);
+        .returning({ ...associationFields, messageType: M.messageType, textContent: M.textContent });
 
       inserted.sort((left, right) =>
         compare(left.senderIdentityType ?? "", right.senderIdentityType ?? "") ||
         compare(left.senderIdentityKey ?? "", right.senderIdentityKey ?? ""));
       for (const message of inserted) {
-        await this.conversations.associateMessage(tx, message);
+        const identity = await this.conversations.associateMessage(tx, message);
+        if (message.messageType === "text") {
+          await this.outbound.recordInboundPreference(
+            tx, identity.conversationId, message.id, identity.senderIdentityType, message.textContent,
+          );
+        }
       }
       return inserted.length;
     });
 
+    for (const status of statuses) await this.delivery.receive(status);
     return {
       accepted,
       duplicates: items.length - accepted,

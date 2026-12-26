@@ -7,7 +7,8 @@ export type NavigationIcon =
   | "employees"
   | "reports"
   | "staff"
-  | "profile";
+  | "profile"
+  | "settings";
 
 export type NavigationItem = {
   title: string;
@@ -106,6 +107,13 @@ export const navigationItems: NavigationItem[] = [
     icon: "profile",
     description:
       "View your account information and assigned roles.",
+    permissions: [],
+  },
+  {
+    title: "Settings",
+    href: "/settings",
+    icon: "settings",
+    description: "Manage preferences, notifications and account security.",
     permissions: [],
   },
 ];

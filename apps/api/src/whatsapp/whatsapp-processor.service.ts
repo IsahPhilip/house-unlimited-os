@@ -27,6 +27,7 @@ import { DatabaseService } from "../database/database.service.js";
 import { WhatsAppConversationService } from "./whatsapp-conversation.service.js";
 import { verifiedSenderPhone } from "./whatsapp-identity.js";
 import { linkWhatsAppMessage, whatsappLeadAttribution } from "./whatsapp-lead-link.js";
+import { customerOptOutReason, preferenceReviewReason } from "./whatsapp-outbound-eligibility.service.js";
 
 const {
   crmContacts,
@@ -92,8 +93,10 @@ export class WhatsAppProcessorService {
     );
   }
 
-  private canRetry(message: Pick<InboundMessage, "wabaId" | "phoneNumberId">) {
+  private canRetry(message: Pick<InboundMessage, "wabaId" | "phoneNumberId" | "reviewReason">) {
     return this.isEnabled() &&
+      message.reviewReason !== customerOptOutReason &&
+      message.reviewReason !== preferenceReviewReason &&
       message.wabaId === this.config.get<string>("WHATSAPP_WABA_ID") &&
       message.phoneNumberId === this.config.get<string>("WHATSAPP_PHONE_NUMBER_ID");
   }
@@ -128,7 +131,7 @@ export class WhatsAppProcessorService {
         items: rows.map(({ wabaId, phoneNumberId, senderIdentityType, senderIdentityKey, ...message }) => ({
           ...message,
           senderPhone: verifiedSenderPhone({ ...message, senderIdentityType, senderIdentityKey }),
-          canRetry: this.canRetry({ wabaId, phoneNumberId }),
+          canRetry: this.canRetry({ wabaId, phoneNumberId, reviewReason: message.reviewReason }),
         })),
         total: result.total,
         page,

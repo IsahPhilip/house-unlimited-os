@@ -158,7 +158,7 @@ const UnreadContext = createContext<{
 });
 
 type UnreadSnapshot = UnreadCounts & {
-  notifications: {
+  notifications?: {
     asOf: string;
     items: { id: string; conversationId: string; receivedAt: string }[];
   };
@@ -166,9 +166,11 @@ type UnreadSnapshot = UnreadCounts & {
 
 export function WhatsAppUnreadProvider({
   enabled,
+  notificationsEnabled = true,
   children,
 }: {
   enabled: boolean;
+  notificationsEnabled?: boolean;
   children: ReactNode;
 }) {
   const [revision, setRevision] = useState(0);
@@ -186,16 +188,23 @@ export function WhatsAppUnreadProvider({
   useInboxPolling(
     inboxIntervals.unread,
     enabled,
-    revision,
+    revision * 2 + Number(notificationsEnabled),
     async (signal) => {
-      const query = new URLSearchParams({ notifications: "true" });
-      if (since.current) query.set("since", since.current);
+      const query = new URLSearchParams();
+      if (notificationsEnabled) query.set("notifications", "true");
+      if (notificationsEnabled && since.current) query.set("since", since.current);
       const result = await crmRequest<UnreadSnapshot>(
         `${conversationsPath}/unread-count?${query}`,
         { signal },
       );
       signal.throwIfAborted();
       setUnread(result.unreadMessages);
+      if (!notificationsEnabled || !result.notifications) {
+        baseline.current = "";
+        since.current = "";
+        seen.current.clear();
+        return;
+      }
       const { asOf, items } = result.notifications;
       if (!baseline.current) baseline.current = asOf;
       let count = 0;
@@ -241,7 +250,7 @@ export function WhatsAppUnreadProvider({
     <UnreadContext.Provider value={value}>
       {children}
       <div aria-live="polite" aria-atomic="true">
-        {enabled && toast && (
+        {enabled && notificationsEnabled && toast && (
           <p
             role="status"
             className="fixed bottom-4 right-4 z-50 max-w-[calc(100vw-2rem)] rounded-lg border border-teal-100 bg-white px-4 py-3 text-sm font-medium text-[#005555] shadow-lg"

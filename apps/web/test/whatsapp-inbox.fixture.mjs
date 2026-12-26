@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { defaultAccountPreferences } from "../src/lib/account.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const uuid = (suffix) =>
@@ -89,6 +90,8 @@ export function createInboxFixture() {
     assignedTo: "agent",
     live: [],
     delayAlphaSync: false,
+    replyRequests: [],
+    outbound: [],
   };
   const endpoint = createServer(async (req, res) => {
     try {
@@ -144,6 +147,43 @@ export function createInboxFixture() {
               ? agentPermissions
               : [],
         });
+      }
+      if (path === "/staff/account/workspace") {
+        return reply(200, {
+          preferences: defaultAccountPreferences,
+          fullName: manager ? "Sample Manager" : "Sample Agent",
+          avatarVersion: null,
+          companyName: "House Unlimited",
+        });
+      }
+      if (path === "/staff/account") {
+        return reply(200, {
+          fullName: "Sample Manager",
+          email: "manager@example.test",
+          emailVerified: true,
+          status: "active",
+          phone: null,
+          roles: ["sales_manager"],
+          permissions: managerPermissions,
+          createdAt: timestamp,
+          lastLoginAt: timestamp,
+          avatarVersion: null,
+          employment: {
+            employeeCode: "TEST-42",
+            fullName: "Sample Manager",
+            workEmail: "manager@example.test",
+            jobTitle: "Portfolio Manager",
+            department: "Sales Operations",
+            hiredOn: "2024-03-12",
+            status: "active",
+          },
+          activity: [
+            { id: "test-activity", action: "signed_in", occurredAt: timestamp },
+          ],
+        });
+      }
+      if (path === "/staff/account/notifications") {
+        return reply(200, { asOf: new Date().toISOString(), items: [] });
       }
       state.calls.push({
         method,
@@ -264,7 +304,7 @@ export function createInboxFixture() {
         );
       }
       const route =
-        /^\/whatsapp\/conversations\/([^/]+)(?:\/(messages(?:\/sync)?|read|notes))?$/.exec(
+        /^\/whatsapp\/conversations\/([^/]+)(?:\/(messages(?:\/sync)?|read|notes|messaging-eligibility))?$/.exec(
           path,
         );
       if (route) {
@@ -291,6 +331,40 @@ export function createInboxFixture() {
               verifiedPhone: item.verifiedPhone,
             },
           });
+        }
+        if (action === "messaging-eligibility") {
+          return reply(200, {
+            eligible: true,
+            mode: "mock",
+            reason: null,
+            windowExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          });
+        }
+        if (action === "messages" && method === "POST") {
+          const input = await getBody();
+          state.replyRequests.push(input);
+          await sleep(350);
+          if (state.replyRequests.length === 1)
+            return reply(500, { message: "Fixture reply failure" });
+          const receivedAt = new Date().toISOString();
+          const message = {
+            id: uuid(190),
+            conversationId,
+            messageType: "text",
+            content: input.text,
+            receivedAt,
+            providerTimestamp: receivedAt,
+            leadId: input.leadId,
+            read: true,
+            readAt: null,
+            media: null,
+            direction: "outbound",
+            origin: "manual",
+            mode: "mock",
+            deliveryStatus: "queued",
+          };
+          state.outbound.push(message);
+          return reply(202, { id: message.id, mode: "mock", status: "queued" });
         }
         if (action === "messages" || action === "messages/sync") {
           const itemId = conversationId === id.alpha ? id.read : uuid(24);
@@ -325,6 +399,11 @@ export function createInboxFixture() {
               receivedAt,
               providerTimestamp,
             }),
+          );
+          itemAt.push(
+            ...state.outbound.filter(
+              (message) => message.conversationId === conversationId,
+            ),
           );
           if (action === "messages/sync") {
             if (state.delayAlphaSync && conversationId === id.alpha)

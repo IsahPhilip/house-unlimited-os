@@ -234,5 +234,10 @@ export function useInboxAction(onAccessError?: (error: unknown) => void) {
     }
   }
 
-  return { busy, error, notice, run };
+  function clearFeedback() {
+    setError(undefined);
+    setNotice("");
+  }
+
+  return { busy, error, notice, run, clearFeedback };
 }

@@ -1,5 +1,7 @@
 "use client";
 
+import { useWorkspacePreferences } from "@/components/account/workspace-preferences";
+
 import Link from "next/link";
 import { useSelectedLayoutSegment } from "next/navigation";
 import {
@@ -14,7 +16,7 @@ import type { ReactNode } from "react";
 import { Filter, Inbox, RefreshCw, Search, ShieldCheck } from "lucide-react";
 
 import { inputClass } from "@/components/crm/crm-ui";
-import { formatDate, label, STATUSES } from "@/lib/crm";
+import {  label, STATUSES } from "@/lib/crm";
 import type { Assignee } from "@/lib/crm";
 import { WHATSAPP_REVIEW_PERMISSIONS } from "@/lib/navigation";
 import { inboxIntervals } from "@/lib/inbox-polling";
@@ -142,6 +144,7 @@ function ConversationList({
   revision: number;
   onAccessError: (error: unknown) => void;
 }) {
+  const { format: { dateTime: formatDate } } = useWorkspacePreferences();
   const { permissions, assignees, refresh } = useInboxWorkspace();
   const [filters, setFilters] = useState<InboxFilters>({
     q: "",

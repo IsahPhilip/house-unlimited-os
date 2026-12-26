@@ -1,5 +1,7 @@
 "use client";
 
+import { useWorkspacePreferences } from "@/components/account/workspace-preferences";
+
 import { useEffect, useState } from "react";
 import type { FormEvent, RefObject } from "react";
 import { StickyNote } from "lucide-react";
@@ -9,7 +11,7 @@ import {
   inputClass,
   primaryButton,
 } from "@/components/crm/crm-ui";
-import { crmRequest, formatDate } from "@/lib/crm";
+import { crmRequest } from "@/lib/crm";
 import { inboxIntervals } from "@/lib/inbox-polling";
 import type { Paginated } from "@/lib/crm";
 import { conversationsPath } from "@/lib/whatsapp-inbox";
@@ -48,6 +50,7 @@ export default function InboxNotes({
   onAccessError: (error: unknown) => void;
   onScopeChange: () => void;
 }) {
+  const { format: { dateTime: formatDate } } = useWorkspacePreferences();
   const [page, setPage] = useState(1);
   const [revision, setRevision] = useState(0);
   const notesPath = `${conversationsPath}/${conversation.id}/notes`;

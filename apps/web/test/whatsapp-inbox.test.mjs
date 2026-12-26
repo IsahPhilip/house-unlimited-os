@@ -11,12 +11,36 @@ import {
   WHATSAPP_REVIEW_PERMISSIONS,
 } from "../src/lib/navigation.ts";
 import {
+  canReplyToLead,
   conversationListPath,
+  deliveryLabels,
   historyPath,
   mergeMessages,
   messageReadIds,
 } from "../src/lib/whatsapp-inbox.ts";
 import { inboxIntervals, pollInbox } from "../src/lib/inbox-polling.ts";
+import {
+  defaultAccountPreferences,
+  workspaceFormatters,
+} from "../src/lib/account.ts";
+
+test("workspace date preferences change displayed time without shifting a calendar date", () => {
+  const lagos = workspaceFormatters({
+    ...defaultAccountPreferences,
+    dateFormat: "iso",
+  });
+  const california = workspaceFormatters({
+    ...defaultAccountPreferences,
+    timezone: "America/Los_Angeles",
+    dateFormat: "iso",
+    timeFormat: "12h",
+    language: "en-US",
+  });
+  assert.equal(lagos.dateOnly("2026-01-01T00:15:00Z"), "2026-01-01");
+  assert.equal(california.dateOnly("2026-01-01T00:15:00Z"), "2025-12-31");
+  assert.equal(california.dateOnly("2026-01-01"), "2026-01-01");
+  assert.match(california.timeOnly("2026-01-01T00:15:00Z"), /4:15\s*PM/);
+});
 
 test("inbox navigation follows CRM read permissions and review requires management access", () => {
   const agent = ["leads:read:assigned", "leads:update:assigned"];
@@ -66,11 +90,40 @@ test("receipts include only explicitly selected unread IDs", () => {
   const first = { id: "first", read: true };
   const second = { id: "second", read: false };
   const third = { id: "third", read: false };
-  const messages = [first, second, third];
+  const messages = [
+    first,
+    second,
+    third,
+    { id: "staff-reply", read: false, direction: "outbound" },
+  ];
   assert.deepEqual(
-    messageReadIds(new Set(["third", "first", "not-loaded"]), messages),
+    messageReadIds(
+      new Set(["third", "first", "not-loaded", "staff-reply"]),
+      messages,
+    ),
     ["third"],
   );
+});
+
+test("reply controls require current lead update access and label provider acceptance distinctly", () => {
+  const lead = { id: "example-lead", assignedTo: { id: "representative" } };
+  assert.equal(canReplyToLead(["leads:read:all"], "manager", lead), false);
+  assert.equal(
+    canReplyToLead(["leads:update:assigned"], "representative", lead),
+    true,
+  );
+  assert.equal(
+    canReplyToLead(["leads:update:assigned"], "other-staff", lead),
+    false,
+  );
+  assert.equal(canReplyToLead(["leads:update:all"], "manager", lead), true);
+  assert.equal(
+    canReplyToLead(["leads:update:all"], "manager", undefined),
+    false,
+  );
+  assert.equal(deliveryLabels.accepted, "Accepted");
+  assert.equal(deliveryLabels.delivered, "Delivered");
+  assert.equal(deliveryLabels.unknown_delivery, "Delivery unknown");
 });
 
 test("incremental messages merge by ID and sort late messages with PostgreSQL precision", () => {

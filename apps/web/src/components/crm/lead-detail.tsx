@@ -1,5 +1,7 @@
 "use client";
 
+import { useWorkspacePreferences } from "@/components/account/workspace-preferences";
+
 import {
   useEffect,
   useState,
@@ -23,7 +25,7 @@ import {
   crmRequest,
   STATUSES,
   ACTIVITY_TYPES,
-  formatDate,
+
   formatMoney,
   label,
 } from "@/lib/crm";
@@ -69,6 +71,7 @@ export default function LeadDetail({
   staffId,
   permissions,
 }: Props) {
+  const { format: { dateTime: formatDate } } = useWorkspacePreferences();
   const id = initial.lead.id;
 
   const canAssign = permissions.includes(

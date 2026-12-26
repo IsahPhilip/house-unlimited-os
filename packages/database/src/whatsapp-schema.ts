@@ -13,6 +13,7 @@ import {
   primaryKey,
   unique,
   uniqueIndex,
+  check,
 } from "drizzle-orm/pg-core";
 
 import {
@@ -27,6 +28,10 @@ export const whatsappSenderIdentityType = pgEnum("whatsapp_sender_identity_type"
   "unresolved",
 ]);
 
+export const whatsappAutomationState = pgEnum("whatsapp_automation_state", [
+  "paused", "active", "human_handover",
+]);
+
 export const whatsappConversations = pgTable("whatsapp_conversations", {
   id: uuid("id").defaultRandom().primaryKey(),
   wabaId: varchar("waba_id", { length: 100 }).notNull(),
@@ -37,6 +42,10 @@ export const whatsappConversations = pgTable("whatsapp_conversations", {
   contactId: uuid("contact_id").references(() => crmContacts.id, { onDelete: "set null" }),
   lastMessageAt: timestamp("last_message_at", { withTimezone: true }),
   inboxChangedAt: timestamp("inbox_changed_at", { withTimezone: true }),
+  automationState: whatsappAutomationState("automation_state").default("paused").notNull(),
+  automationChangedAt: timestamp("automation_changed_at", { withTimezone: true }),
+  automationChangedBy: text("automation_changed_by").references(() => user.id, { onDelete: "set null" }),
+  automationReason: varchar("automation_reason", { length: 200 }),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
@@ -265,3 +274,89 @@ export type WhatsAppInboundMessage =
 
 export type NewWhatsAppInboundMessage =
   typeof whatsappInboundMessages.$inferInsert;
+
+export const whatsappOutboundOrigin = pgEnum("whatsapp_outbound_origin", ["manual", "automation"]);
+export const whatsappOutboundMode = pgEnum("whatsapp_outbound_mode", ["mock", "test"]);
+export const whatsappOutboundStatus = pgEnum("whatsapp_outbound_status", [
+  "queued", "sending", "accepted", "sent", "delivered", "read", "failed", "cancelled", "unknown_delivery",
+]);
+export const whatsappDeliveryStatus = pgEnum("whatsapp_delivery_status", ["sent", "delivered", "read", "failed"]);
+export const whatsappPreferenceAction = pgEnum("whatsapp_preference_action", ["opt_in", "opt_out"]);
+export const whatsappPreferenceSource = pgEnum("whatsapp_preference_source", ["staff", "inbound"]);
+
+export const whatsappOutboundMessages = pgTable("whatsapp_outbound_messages", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  conversationId: uuid("conversation_id").notNull().references(() => whatsappConversations.id, { onDelete: "restrict" }),
+  leadId: uuid("lead_id").notNull().references(() => crmLeads.id, { onDelete: "restrict" }),
+  contactId: uuid("contact_id").references(() => crmContacts.id, { onDelete: "set null" }),
+  wabaId: varchar("waba_id", { length: 100 }).notNull(),
+  phoneNumberId: varchar("phone_number_id", { length: 100 }).notNull(),
+  recipientIdentity: varchar("recipient_identity", { length: 512 }).notNull(),
+  recipientIdentityType: whatsappSenderIdentityType("recipient_identity_type").notNull(),
+  messageType: varchar("message_type", { length: 50 }).default("text").notNull(),
+  content: text("content").notNull(),
+  origin: whatsappOutboundOrigin("origin").notNull(),
+  mode: whatsappOutboundMode("mode").notNull(),
+  sentBy: text("sent_by").references(() => user.id, { onDelete: "set null" }),
+  idempotencyKey: uuid("idempotency_key").notNull(),
+  providerMessageId: varchar("provider_message_id", { length: 512 }),
+  status: whatsappOutboundStatus("status").default("queued").notNull(),
+  attemptCount: integer("attempt_count").default(0).notNull(),
+  nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).defaultNow().notNull(),
+  lastAttemptAt: timestamp("last_attempt_at", { withTimezone: true }),
+  claimToken: uuid("claim_token"),
+  leaseUntil: timestamp("lease_until", { withTimezone: true }),
+  acceptedAt: timestamp("accepted_at", { withTimezone: true }),
+  sentAt: timestamp("sent_at", { withTimezone: true }),
+  deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+  readAt: timestamp("read_at", { withTimezone: true }),
+  failedAt: timestamp("failed_at", { withTimezone: true }),
+  errorCode: varchar("error_code", { length: 64 }),
+  errorDescription: varchar("error_description", { length: 200 }),
+  inboxChangedAt: timestamp("inbox_changed_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+  unique("whatsapp_outbound_idempotency_unique").on(table.idempotencyKey),
+  uniqueIndex("whatsapp_outbound_provider_unique").on(table.wabaId, table.phoneNumberId, table.providerMessageId)
+    .where(sql`${table.providerMessageId} IS NOT NULL`),
+  index("whatsapp_outbound_queue_idx").on(table.nextAttemptAt, table.id).where(sql`${table.status} = 'queued'`),
+  index("whatsapp_outbound_leases_idx").on(table.leaseUntil, table.id).where(sql`${table.status} = 'sending'`),
+  index("whatsapp_outbound_history_idx").on(table.conversationId, table.createdAt, table.id),
+  index("whatsapp_outbound_sync_idx").on(table.conversationId, table.inboxChangedAt, table.id)
+    .where(sql`${table.inboxChangedAt} IS NOT NULL`),
+  check("whatsapp_outbound_text_check", sql`${table.messageType} = 'text' AND length(${table.content}) BETWEEN 1 AND 4096`),
+]);
+
+export const whatsappDeliveryEvents = pgTable("whatsapp_delivery_events", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  outboundMessageId: uuid("outbound_message_id").references(() => whatsappOutboundMessages.id, { onDelete: "restrict" }),
+  callbackId: uuid("callback_id"),
+  providerMessageId: varchar("provider_message_id", { length: 512 }).notNull(),
+  wabaId: varchar("waba_id", { length: 100 }).notNull(),
+  phoneNumberId: varchar("phone_number_id", { length: 100 }).notNull(),
+  status: whatsappDeliveryStatus("status").notNull(),
+  providerTimestamp: timestamp("provider_timestamp", { withTimezone: true }).notNull(),
+  errorCode: varchar("error_code", { length: 64 }),
+  errorDescription: varchar("error_description", { length: 200 }),
+  receivedAt: timestamp("received_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+  unique("whatsapp_delivery_event_unique")
+    .on(table.wabaId, table.phoneNumberId, table.providerMessageId, table.status, table.providerTimestamp),
+  index("whatsapp_delivery_outbound_idx").on(table.outboundMessageId),
+]);
+
+export const whatsappPreferenceEvents = pgTable("whatsapp_preference_events", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  conversationId: uuid("conversation_id").notNull().references(() => whatsappConversations.id, { onDelete: "restrict" }),
+  contactId: uuid("contact_id").references(() => crmContacts.id, { onDelete: "set null" }),
+  inboundMessageId: uuid("inbound_message_id").references(() => whatsappInboundMessages.id, { onDelete: "restrict" }),
+  staffUserId: text("staff_user_id").references(() => user.id, { onDelete: "set null" }),
+  action: whatsappPreferenceAction("action").notNull(),
+  source: whatsappPreferenceSource("source").notNull(),
+  purpose: varchar("purpose", { length: 64 }).notNull(),
+  occurredAt: timestamp("occurred_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+  unique("whatsapp_preference_inbound_unique").on(table.inboundMessageId),
+  index("whatsapp_preference_latest_idx").on(table.conversationId, table.occurredAt, table.id),
+]);

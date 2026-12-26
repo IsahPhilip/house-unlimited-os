@@ -1,5 +1,7 @@
 "use client";
 
+import { useWorkspacePreferences } from "@/components/account/workspace-preferences";
+
 import Link from "next/link";
 import { useEffect, useRef } from "react";
 import type { FormEvent } from "react";
@@ -12,7 +14,7 @@ import {
   secondaryButton,
   StatusBadge,
 } from "@/components/crm/crm-ui";
-import { crmRequest, formatDate, formatMoney, label } from "@/lib/crm";
+import { crmRequest,  formatMoney, label } from "@/lib/crm";
 import type { Lead, LeadRecord } from "@/lib/crm";
 import { inboxIntervals } from "@/lib/inbox-polling";
 import type { ConversationDetails, LeadSummary } from "@/lib/whatsapp-inbox";
@@ -68,6 +70,7 @@ export default function CustomerDetails({
   onAddNote: () => void;
   onAccessError: (error: unknown) => void;
 }) {
+  const { format: { dateTime: formatDate } } = useWorkspacePreferences();
   const { staffId, permissions, assignees } = useInboxWorkspace();
   const record = useCrmQuery<LeadRecord>(
     lead ? `/leads/${lead.id}` : null,

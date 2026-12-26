@@ -9,7 +9,7 @@ import {
 import { authClient } from "@/lib/auth-client";
 import { notifyWorkspaceSessionChange } from "@/lib/crm";
 
-export default function SignOutButton() {
+export default function SignOutButton({ className }: { className?: string } = {}) {
   const [loading, setLoading] = useState(false);
 
   const [error, setError] = useState("");
@@ -42,7 +42,7 @@ export default function SignOutButton() {
       <button
         onClick={handleSignOut}
         disabled={loading}
-        className="flex items-center gap-2 rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:opacity-50"
+        className={className ?? "flex items-center gap-2 rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:opacity-50"}
       >
         {loading ? (
           <LoaderCircle className="h-4 w-4 animate-spin" />

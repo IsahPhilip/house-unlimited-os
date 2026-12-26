@@ -43,7 +43,58 @@ export type Message = {
   readAt: string | null;
   media: { type: string } | null;
   processingStatus?: "pending" | "processed" | "needs_review" | "dismissed";
+  direction?: "inbound" | "outbound";
+  deliveryStatus?: DeliveryStatus;
+  origin?: "manual" | "automation";
+  mode?: "mock" | "test";
 };
+
+export type DeliveryStatus =
+  | "queued"
+  | "sending"
+  | "accepted"
+  | "sent"
+  | "delivered"
+  | "read"
+  | "failed"
+  | "cancelled"
+  | "unknown_delivery";
+export type ReplyEligibility = {
+  eligible: boolean;
+  reason: string | null;
+  mode: "mock" | "test";
+  windowExpiresAt: string | null;
+};
+export type QueuedReply = {
+  id: string;
+  status: DeliveryStatus;
+  mode: "mock" | "test";
+};
+
+export const deliveryLabels: Record<DeliveryStatus, string> = {
+  queued: "Queued",
+  sending: "Sending",
+  accepted: "Accepted",
+  sent: "Sent",
+  delivered: "Delivered",
+  read: "Read by recipient",
+  failed: "Failed",
+  cancelled: "Cancelled",
+  unknown_delivery: "Delivery unknown",
+};
+
+export function canReplyToLead(
+  permissions: readonly string[],
+  staffId: string,
+  lead?: LeadSummary,
+) {
+  return (
+    !!lead &&
+    (permissions.includes("leads:update:all") ||
+      (permissions.includes("leads:update:assigned") &&
+        lead.assignedTo?.id === staffId))
+  );
+}
 
 export type MessagePage = {
   items: Message[];
@@ -178,7 +229,10 @@ export function messageReadIds(
   messages: readonly Message[],
 ) {
   return messages
-    .filter(({ id, read }) => !read && selected.has(id))
+    .filter(
+      ({ id, read, direction }) =>
+        direction !== "outbound" && !read && selected.has(id),
+    )
     .slice(0, 100)
     .map(({ id }) => id);
 }
@@ -190,4 +244,6 @@ export const reviewReasons: Record<string, string> = {
   ambiguous_active_lead: "Multiple possible leads",
   previous_lead_requires_review: "Previous lead needs review",
   processing_failed: "Processing failed",
+  whatsapp_preference_review: "Communication preference needs review",
+  whatsapp_customer_opt_out: "Customer opted out",
 };

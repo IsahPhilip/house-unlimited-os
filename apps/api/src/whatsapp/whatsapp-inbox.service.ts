@@ -3,7 +3,12 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { crmSchema, schema, whatsappSchema } from '@house-unlimited/database';
+import {
+  crmSchema,
+  schema,
+  staffSettingsSchema,
+  whatsappSchema,
+} from '@house-unlimited/database';
 import {
   and,
   asc,
@@ -43,8 +48,13 @@ const {
   crmLeads: leads,
   crmLeadActivities: activities,
 } = crmSchema;
-const { whatsappInboundMessages: messages, whatsappMessageReads: reads } =
-  whatsappSchema;
+const {
+  whatsappInboundMessages: messages,
+  whatsappMessageReads: reads,
+  whatsappOutboundMessages: outbound,
+} = whatsappSchema;
+type Outbound = typeof outbound.$inferSelect;
+type ProcessingStatus = typeof messages.$inferSelect.processingStatus;
 const { user } = schema;
 
 type Transaction = Parameters<
@@ -376,13 +386,92 @@ export class WhatsAppInboxService {
     if (!visible) throw new NotFoundException('Conversation not found');
   }
 
+  private visibleHistory(tx: Transaction, staff: StaffIdentity, id: string) {
+    const inbound = this.visibleMessages(tx, staff, id);
+    return tx.$with('visible_history').as(
+      tx
+        .with(inbound)
+        .select({
+          id: inbound.id,
+          messageType: inbound.messageType,
+          textContent: inbound.textContent,
+          receivedAt: inbound.receivedAt,
+          providerTimestamp: inbound.providerTimestamp,
+          inboxChangedAt: inbound.inboxChangedAt,
+          leadId: inbound.leadId,
+          readAt: inbound.readAt,
+          hasMedia: inbound.hasMedia,
+          processingStatus:
+            sql<ProcessingStatus | null>`${inbound.processingStatus}`.as(
+              'processing_status',
+            ),
+          direction: sql<'inbound' | 'outbound'>`'inbound'::text`.as(
+            'direction',
+          ),
+          deliveryStatus: sql<
+            Outbound['status'] | null
+          >`null::whatsapp_outbound_status`.as('delivery_status'),
+          origin: sql<
+            Outbound['origin'] | null
+          >`null::whatsapp_outbound_origin`.as('origin'),
+          mode: sql<Outbound['mode'] | null>`null::whatsapp_outbound_mode`.as(
+            'mode',
+          ),
+        })
+        .from(inbound)
+        .unionAll(
+          tx
+            .select({
+              id: outbound.id,
+              messageType: outbound.messageType,
+              textContent: outbound.content,
+              receivedAt: outbound.createdAt,
+              providerTimestamp: outbound.createdAt,
+              inboxChangedAt: outbound.inboxChangedAt,
+              leadId: outbound.leadId,
+              readAt: sql<Date | null>`null::timestamptz`,
+              hasMedia: sql<boolean>`false`,
+              processingStatus: sql<ProcessingStatus | null>`null::whatsapp_processing_status`,
+              direction: sql<'inbound' | 'outbound'>`'outbound'::text`,
+              deliveryStatus: outbound.status,
+              origin: outbound.origin,
+              mode: outbound.mode,
+            })
+            .from(outbound)
+            .innerJoin(
+              leads,
+              and(
+                eq(outbound.leadId, leads.id),
+                this.crm.leadScope(staff, 'read'),
+              ),
+            )
+            .where(
+              and(
+                eq(outbound.conversationId, id),
+                exists(
+                  tx
+                    .select({ id: messages.id })
+                    .from(messages)
+                    .where(
+                      and(
+                        eq(messages.leadId, outbound.leadId),
+                        this.messageScope(staff, id),
+                      ),
+                    ),
+                ),
+              ),
+            ),
+        ),
+    );
+  }
+
   async listMessages(staff: StaffIdentity, id: string, query: MessageQuery) {
     const cursor = query.cursor
       ? decodeMessageCursor(query.cursor, id)
       : undefined;
     return this.database.db.transaction(async (tx) => {
       await this.requireConversation(tx, staff, id);
-      const visible = this.visibleMessages(tx, staff, id);
+      const visible = this.visibleHistory(tx, staff, id);
       const rows = await tx
         .with(visible)
         .select(this.historyFields(visible))
@@ -431,7 +520,7 @@ export class WhatsAppInboxService {
   }
 
   private historyFields(
-    visible: ReturnType<WhatsAppInboxService['visibleMessages']>,
+    visible: ReturnType<WhatsAppInboxService['visibleHistory']>,
   ) {
     return {
       id: visible.id,
@@ -445,6 +534,10 @@ export class WhatsAppInboxService {
       readAt: visible.readAt,
       hasMedia: visible.hasMedia,
       processingStatus: visible.processingStatus,
+      direction: visible.direction,
+      deliveryStatus: visible.deliveryStatus,
+      origin: visible.origin,
+      mode: visible.mode,
     };
   }
 
@@ -453,6 +546,9 @@ export class WhatsAppInboxService {
     {
       hasMedia,
       processingStatus,
+      deliveryStatus,
+      origin,
+      mode,
       ...row
     }: {
       id: string;
@@ -465,14 +561,21 @@ export class WhatsAppInboxService {
       leadId: string | null;
       readAt: Date | null;
       hasMedia: boolean;
-      processingStatus: typeof messages.$inferSelect.processingStatus;
+      processingStatus: ProcessingStatus | null;
+      direction: 'inbound' | 'outbound';
+      deliveryStatus: Outbound['status'] | null;
+      origin: Outbound['origin'] | null;
+      mode: Outbound['mode'] | null;
     },
   ) {
     return {
       ...row,
-      read: row.readAt !== null,
+      read: row.direction === 'outbound' || row.readAt !== null,
       media: hasMedia ? { type: row.messageType } : null,
-      ...(this.canReview(staff) ? { processingStatus } : {}),
+      ...(this.canReview(staff) && processingStatus
+        ? { processingStatus }
+        : {}),
+      ...(row.direction === 'outbound' ? { deliveryStatus, origin, mode } : {}),
     };
   }
 
@@ -495,7 +598,7 @@ export class WhatsAppInboxService {
       : undefined;
     return this.database.db.transaction(async (tx) => {
       await this.requireConversation(tx, staff, id);
-      const visible = this.visibleMessages(tx, staff, id);
+      const visible = this.visibleHistory(tx, staff, id);
       const rows = query.validateOnly
         ? []
         : await tx
@@ -540,7 +643,12 @@ export class WhatsAppInboxService {
           ? this.syncCursor(id, { id: last.id, changedAt: last.changedAt })
           : (query.cursor ?? null),
         hasMore: rows.length > query.limit,
-        known,
+        known: known.map(({ id, leadId, readAt, ...metadata }) => ({
+          id,
+          leadId,
+          readAt,
+          ...(metadata.processingStatus ? metadata : {}),
+        })),
       };
     }, readSnapshot);
   }
@@ -588,25 +696,36 @@ export class WhatsAppInboxService {
       } = await tx.execute<{ asOf: string }>(sql`
         select ${preciseTime(sql`transaction_timestamp()`)} as "asOf"
       `);
-      const visible = this.visibleMessages(tx, staff);
-      const items = query.since
+      const { staffPreferences } = staffSettingsSchema;
+      const [settings] = query.since
         ? await tx
-            .with(visible)
             .select({
-              id: visible.id,
-              conversationId: visible.conversationId,
-              receivedAt: visible.receivedAt,
+              inApp: staffPreferences.inApp,
+              whatsapp: staffPreferences.whatsapp,
             })
-            .from(visible)
-            .where(
-              and(
-                isNull(visible.readAt),
-                sql`${visible.receivedAt} >= ${query.since}::timestamptz`,
-              ),
-            )
-            .orderBy(desc(visible.receivedAt), desc(visible.id))
-            .limit(50)
+            .from(staffPreferences)
+            .where(eq(staffPreferences.userId, staff.id))
         : [];
+      const visible = this.visibleMessages(tx, staff);
+      const items =
+        query.since && (!settings || (settings.inApp && settings.whatsapp))
+          ? await tx
+              .with(visible)
+              .select({
+                id: visible.id,
+                conversationId: visible.conversationId,
+                receivedAt: visible.receivedAt,
+              })
+              .from(visible)
+              .where(
+                and(
+                  isNull(visible.readAt),
+                  sql`${visible.receivedAt} >= ${query.since}::timestamptz`,
+                ),
+              )
+              .orderBy(desc(visible.receivedAt), desc(visible.id))
+              .limit(50)
+          : [];
       return { ...totals, notifications: { asOf: snapshot.asOf, items } };
     }, readSnapshot);
   }

@@ -307,7 +307,7 @@ export async function crmRequest<T>(
     "application/json",
   );
 
-  if (options.body) {
+  if (options.body && !headers.has("Content-Type")) {
     headers.set(
       "Content-Type",
       "application/json",

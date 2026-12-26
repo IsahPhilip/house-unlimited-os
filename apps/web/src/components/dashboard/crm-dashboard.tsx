@@ -12,8 +12,9 @@ import {
 import {
   STATUSES,
   label,
-  formatDate,
 } from "@/lib/crm";
+import { defaultAccountPreferences, workspaceFormatters } from "@/lib/account";
+import type { AccountPreferences } from "@/lib/account";
 
 import type {
   CrmDashboardData,
@@ -62,9 +63,12 @@ function ProgressBar({
 
 export default function CrmDashboard({
   data,
+  preferences = defaultAccountPreferences,
 }: {
   data: CrmDashboardData;
+  preferences?: AccountPreferences;
 }) {
+  const { dateTime: formatDate } = workspaceFormatters(preferences);
   const {
     summary,
     byStatus,
@@ -315,7 +319,7 @@ export default function CrmDashboard({
                       {formatDate(
                         item.nextFollowUpAt,
                       )}
-                      {" WAT"}
+                      {" "}{preferences.timezone}
                     </p>
 
                   </div>
@@ -554,7 +558,7 @@ export default function CrmDashboard({
 
       <p className="text-xs text-gray-500">
         CRM data as of{" "}
-        {formatDate(data.asOf)} WAT.
+        {formatDate(data.asOf)} {preferences.timezone}.
       </p>
 
     </div>
