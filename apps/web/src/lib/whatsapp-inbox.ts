@@ -36,6 +36,8 @@ export type Message = {
   content: string | null;
   receivedAt: string;
   providerTimestamp: string;
+  cursorProvider?: string;
+  cursorReceived?: string;
   leadId: string | null;
   read: boolean;
   readAt: string | null;
@@ -43,7 +45,21 @@ export type Message = {
   processingStatus?: "pending" | "processed" | "needs_review" | "dismissed";
 };
 
-export type MessagePage = { items: Message[]; nextCursor: string | null };
+export type MessagePage = {
+  items: Message[];
+  nextCursor: string | null;
+  syncCursor?: string | null;
+};
+export type KnownMessage = Pick<
+  Message,
+  "id" | "leadId" | "readAt" | "processingStatus"
+>;
+export type MessageSync = {
+  items: Message[];
+  cursor: string | null;
+  hasMore: boolean;
+  known: KnownMessage[];
+};
 export type ConversationPage = Paginated<Conversation>;
 export type UnreadCounts = {
   unreadMessages: number;
@@ -129,9 +145,32 @@ export function historyPath(id: string, cursor?: string) {
   return `${conversationsPath}/${id}/messages${cursor ? `?${new URLSearchParams({ cursor })}` : ""}`;
 }
 
-export function prependMessages(older: Message[], current: Message[]) {
-  const known = new Set(current.map(({ id }) => id));
-  return [...older.filter(({ id }) => !known.has(id)), ...current];
+export function messageSyncPath(
+  id: string,
+  cursor: string | null,
+  known: string[],
+  validateOnly = false,
+) {
+  const query = new URLSearchParams({ limit: "100" });
+  if (cursor) query.set("cursor", cursor);
+  if (known.length) query.set("known", known.join(","));
+  if (validateOnly) query.set("validateOnly", "true");
+  return `${conversationsPath}/${id}/messages/sync?${query}`;
+}
+
+export function mergeMessages(current: Message[], incoming: Message[]) {
+  const messages = new Map(current.map((message) => [message.id, message]));
+  for (const message of incoming) messages.set(message.id, message);
+  return [...messages.values()].sort(
+    (a, b) =>
+      (a.cursorProvider ?? a.providerTimestamp).localeCompare(
+        b.cursorProvider ?? b.providerTimestamp,
+      ) ||
+      (a.cursorReceived ?? a.receivedAt).localeCompare(
+        b.cursorReceived ?? b.receivedAt,
+      ) ||
+      a.id.localeCompare(b.id),
+  );
 }
 
 export function messageReadIds(

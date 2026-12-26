@@ -19,6 +19,7 @@ import {
   or,
   sql,
 } from 'drizzle-orm';
+import type { SQLWrapper } from 'drizzle-orm';
 
 import type { StaffIdentity } from '../auth/access/access.guard.js';
 import { CrmService } from '../crm/crm.service.js';
@@ -26,12 +27,15 @@ import type { Pagination } from '../crm/crm.validation.js';
 import { DatabaseService } from '../database/database.service.js';
 import {
   decodeMessageCursor,
+  decodeSyncCursor,
   encodeMessageCursor,
 } from './whatsapp-inbox.validation.js';
 import type {
   ConversationQuery,
   InboxNoteInput,
   MessageQuery,
+  MessageSyncQuery,
+  UnreadQuery,
 } from './whatsapp-inbox.validation.js';
 
 const {
@@ -51,6 +55,11 @@ const readSnapshot = {
   isolationLevel: 'repeatable read',
   accessMode: 'read only',
 } as const;
+
+// Keep the precision PostgreSQL uses for ordering when sending cursor keys.
+function preciseTime(column: SQLWrapper) {
+  return sql<string>`to_char(${column} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+}
 
 @Injectable()
 export class WhatsAppInboxService {
@@ -104,6 +113,7 @@ export class WhatsAppInboxService {
           ),
           providerTimestamp: messages.providerTimestamp,
           receivedAt: messages.receivedAt,
+          inboxChangedAt: messages.inboxChangedAt,
           processingStatus: messages.processingStatus,
           readAt: reads.readAt,
           leadStatus: leads.status,
@@ -373,22 +383,9 @@ export class WhatsAppInboxService {
     return this.database.db.transaction(async (tx) => {
       await this.requireConversation(tx, staff, id);
       const visible = this.visibleMessages(tx, staff, id);
-      // Preserve PostgreSQL microseconds through the cursor, beyond JavaScript Date precision.
       const rows = await tx
         .with(visible)
-        .select({
-          id: visible.id,
-          messageType: visible.messageType,
-          content: visible.textContent,
-          receivedAt: visible.receivedAt,
-          providerTimestamp: visible.providerTimestamp,
-          cursorReceived: sql<string>`to_char(${visible.receivedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-          cursorProvider: sql<string>`to_char(${visible.providerTimestamp} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-          leadId: visible.leadId,
-          readAt: visible.readAt,
-          hasMedia: visible.hasMedia,
-          processingStatus: visible.processingStatus,
-        })
+        .select(this.historyFields(visible))
         .from(visible)
         .where(
           cursor
@@ -413,24 +410,137 @@ export class WhatsAppInboxService {
               receivedAt: oldest.cursorReceived,
             })
           : null;
+      const [latestChange] = cursor
+        ? []
+        : await tx
+            .with(visible)
+            .select({
+              id: visible.id,
+              changedAt: preciseTime(visible.inboxChangedAt),
+            })
+            .from(visible)
+            .where(isNotNull(visible.inboxChangedAt))
+            .orderBy(desc(visible.inboxChangedAt), desc(visible.id))
+            .limit(1);
       return {
-        items: page
-          .reverse()
-          .map(
-            ({
-              cursorProvider: _provider,
-              cursorReceived: _received,
-              hasMedia,
-              processingStatus,
-              ...row
-            }) => ({
-              ...row,
-              read: row.readAt !== null,
-              media: hasMedia ? { type: row.messageType } : null,
-              ...(this.canReview(staff) ? { processingStatus } : {}),
-            }),
-          ),
+        items: page.reverse().map((row) => this.historyItem(staff, row)),
         nextCursor,
+        ...(cursor ? {} : { syncCursor: this.syncCursor(id, latestChange) }),
+      };
+    }, readSnapshot);
+  }
+
+  private historyFields(
+    visible: ReturnType<WhatsAppInboxService['visibleMessages']>,
+  ) {
+    return {
+      id: visible.id,
+      messageType: visible.messageType,
+      content: visible.textContent,
+      receivedAt: visible.receivedAt,
+      providerTimestamp: visible.providerTimestamp,
+      cursorReceived: preciseTime(visible.receivedAt),
+      cursorProvider: preciseTime(visible.providerTimestamp),
+      leadId: visible.leadId,
+      readAt: visible.readAt,
+      hasMedia: visible.hasMedia,
+      processingStatus: visible.processingStatus,
+    };
+  }
+
+  private historyItem(
+    staff: StaffIdentity,
+    {
+      hasMedia,
+      processingStatus,
+      ...row
+    }: {
+      id: string;
+      messageType: string;
+      content: string | null;
+      receivedAt: Date;
+      providerTimestamp: Date;
+      cursorReceived: string;
+      cursorProvider: string;
+      leadId: string | null;
+      readAt: Date | null;
+      hasMedia: boolean;
+      processingStatus: typeof messages.$inferSelect.processingStatus;
+    },
+  ) {
+    return {
+      ...row,
+      read: row.readAt !== null,
+      media: hasMedia ? { type: row.messageType } : null,
+      ...(this.canReview(staff) ? { processingStatus } : {}),
+    };
+  }
+
+  private syncCursor(id: string, change?: { id: string; changedAt: string }) {
+    return change
+      ? encodeMessageCursor({
+          conversationId: id.toLowerCase(),
+          ...change,
+        })
+      : null;
+  }
+
+  async syncMessages(
+    staff: StaffIdentity,
+    id: string,
+    query: MessageSyncQuery,
+  ) {
+    const cursor = query.cursor
+      ? decodeSyncCursor(query.cursor, id)
+      : undefined;
+    return this.database.db.transaction(async (tx) => {
+      await this.requireConversation(tx, staff, id);
+      const visible = this.visibleMessages(tx, staff, id);
+      const rows = query.validateOnly
+        ? []
+        : await tx
+            .with(visible)
+            .select({
+              ...this.historyFields(visible),
+              changedAt: preciseTime(visible.inboxChangedAt),
+            })
+            .from(visible)
+            .where(
+              and(
+                isNotNull(visible.inboxChangedAt),
+                cursor
+                  ? sql`(${visible.inboxChangedAt}, ${visible.id}) >
+            (${cursor.changedAt}::timestamptz, ${cursor.id}::uuid)`
+                  : undefined,
+              ),
+            )
+            .orderBy(asc(visible.inboxChangedAt), asc(visible.id))
+            .limit(query.limit + 1);
+      const page = rows.slice(0, query.limit);
+      const last = page.at(-1);
+      const known = query.known?.length
+        ? await tx
+            .with(visible)
+            .select({
+              id: visible.id,
+              leadId: visible.leadId,
+              readAt: visible.readAt,
+              ...(this.canReview(staff)
+                ? { processingStatus: visible.processingStatus }
+                : {}),
+            })
+            .from(visible)
+            .where(inArray(visible.id, query.known))
+        : [];
+      return {
+        items: page.map(({ changedAt: _changedAt, ...row }) =>
+          this.historyItem(staff, row),
+        ),
+        cursor: last
+          ? this.syncCursor(id, { id: last.id, changedAt: last.changedAt })
+          : (query.cursor ?? null),
+        hasMore: rows.length > query.limit,
+        known,
       };
     }, readSnapshot);
   }
@@ -469,11 +579,36 @@ export class WhatsAppInboxService {
     return result;
   }
 
-  getUnreadCounts(staff: StaffIdentity) {
-    return this.database.db.transaction(
-      (tx) => this.countUnread(tx, staff),
-      readSnapshot,
-    );
+  getUnreadCounts(staff: StaffIdentity, query: UnreadQuery) {
+    return this.database.db.transaction(async (tx) => {
+      const totals = await this.countUnread(tx, staff);
+      if (!query.notifications) return totals;
+      const {
+        rows: [snapshot],
+      } = await tx.execute<{ asOf: string }>(sql`
+        select ${preciseTime(sql`transaction_timestamp()`)} as "asOf"
+      `);
+      const visible = this.visibleMessages(tx, staff);
+      const items = query.since
+        ? await tx
+            .with(visible)
+            .select({
+              id: visible.id,
+              conversationId: visible.conversationId,
+              receivedAt: visible.receivedAt,
+            })
+            .from(visible)
+            .where(
+              and(
+                isNull(visible.readAt),
+                sql`${visible.receivedAt} >= ${query.since}::timestamptz`,
+              ),
+            )
+            .orderBy(desc(visible.receivedAt), desc(visible.id))
+            .limit(50)
+        : [];
+      return { ...totals, notifications: { asOf: snapshot.asOf, items } };
+    }, readSnapshot);
   }
 
   async markRead(staff: StaffIdentity, id: string, messageIds: string[]) {

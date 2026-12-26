@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import type { FormEvent } from "react";
 import { ArrowUpRight, StickyNote } from "lucide-react";
 
@@ -14,8 +14,14 @@ import {
 } from "@/components/crm/crm-ui";
 import { crmRequest, formatDate, formatMoney, label } from "@/lib/crm";
 import type { Lead, LeadRecord } from "@/lib/crm";
+import { inboxIntervals } from "@/lib/inbox-polling";
 import type { ConversationDetails, LeadSummary } from "@/lib/whatsapp-inbox";
-import { inboxError, isAccessError, useCrmQuery } from "./inbox-data";
+import {
+  inboxError,
+  isAccessError,
+  SyncStatus,
+  useCrmQuery,
+} from "./inbox-data";
 import { Avatar, LoadingRows, useInboxAction } from "./inbox-ui";
 import { useInboxWorkspace } from "./inbox-workspace";
 
@@ -48,19 +54,28 @@ function budget(lead: Lead | undefined) {
 export default function CustomerDetails({
   conversation,
   lead,
+  active,
+  revision,
   onAssigned,
   onAddNote,
   onAccessError,
 }: {
   conversation: ConversationDetails;
   lead?: LeadSummary;
+  active: boolean;
+  revision: number;
   onAssigned: () => void;
   onAddNote: () => void;
   onAccessError: (error: unknown) => void;
 }) {
   const { staffId, permissions, assignees } = useInboxWorkspace();
-  const record = useCrmQuery<LeadRecord>(lead ? `/leads/${lead.id}` : null);
+  const record = useCrmQuery<LeadRecord>(
+    lead ? `/leads/${lead.id}` : null,
+    revision,
+    { interval: inboxIntervals.details, enabled: active },
+  );
   const action = useInboxAction(onAccessError);
+  const deniedLead = useRef<string | undefined>(undefined);
   const current = record?.data?.lead;
   const phone =
     conversation.contact?.verifiedPhone ?? conversation.verifiedPhone;
@@ -77,8 +92,16 @@ export default function CustomerDetails({
   const canAssign = canUpdate && permissions.includes("leads:assign");
 
   useEffect(() => {
-    if (isAccessError(record?.error)) onAccessError(record?.error);
-  }, [record?.error, onAccessError]);
+    if (record?.data) deniedLead.current = undefined;
+    if (
+      lead &&
+      isAccessError(record?.error) &&
+      deniedLead.current !== lead.id
+    ) {
+      deniedLead.current = lead.id;
+      onAccessError(record?.error);
+    }
+  }, [lead, record?.data, record?.error, onAccessError]);
 
   function assign(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -129,7 +152,11 @@ export default function CustomerDetails({
         className="space-y-3 border-t border-gray-200 pt-4"
       >
         <h3 className="text-sm font-semibold">Selected CRM lead</h3>
-        {!lead ? (
+        {isAccessError(record?.error) ? (
+          <p className="text-sm text-gray-600">
+            This lead is no longer available to you.
+          </p>
+        ) : !lead ? (
           <p className="text-sm text-gray-600">
             No CRM lead is linked to this conversation.
           </p>
@@ -165,7 +192,11 @@ export default function CustomerDetails({
               />
             </dl>
             {!record && <LoadingRows label="Loading lead details" count={1} />}
-            {!!record?.error && !isAccessError(record.error) && (
+            <SyncStatus
+              status={record?.status}
+              stale={!!record?.data && !!record?.error}
+            />
+            {!!record?.error && !record?.data && (
               <ErrorMessage message={inboxError(record.error)} />
             )}
             <div className="flex flex-wrap gap-2 pt-1">

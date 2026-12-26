@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
@@ -35,6 +36,13 @@ function listen(server) {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => resolve(server.address().port));
   });
+}
+
+async function reservePort() {
+  const reserved = createServer();
+  const port = await listen(reserved);
+  await new Promise((resolve) => reserved.close(resolve));
+  return port;
 }
 
 function chromium() {
@@ -75,72 +83,203 @@ async function connect(debugUrl, cleanup) {
     });
 }
 
+async function startWeb(context, backendPort, port = undefined) {
+  port ??= await reservePort();
+  const site = `http://127.0.0.1:${port}`;
+  const cwd = fileURLToPath(new URL("../", import.meta.url));
+  const next = spawn(
+    process.execPath,
+    [
+      fileURLToPath(import.meta.resolve("next/dist/bin/next")),
+      "dev",
+      "-H",
+      "127.0.0.1",
+      "-p",
+      String(port),
+    ],
+    {
+      cwd,
+      windowsHide: true,
+      stdio: ["ignore", "ignore", "pipe"],
+      env: {
+        ...process.env,
+        API_INTERNAL_URL: `http://127.0.0.1:${backendPort}`,
+        NEXT_TELEMETRY_DISABLED: "1",
+      },
+    },
+  );
+  next.stderr.resume();
+  context.after(() => {
+    if (next.exitCode !== null || next.signalCode !== null) return;
+    if (process.platform === "win32" && next.pid) {
+      try {
+        execFileSync("taskkill.exe", ["/PID", String(next.pid), "/T", "/F"], {
+          windowsHide: true,
+          stdio: "ignore",
+        });
+        return;
+      } catch {
+        // The process may have exited while the test was cleaning up.
+      }
+    }
+    next.kill();
+  });
+  await eventually(
+    async () => {
+      const response = await fetch(`${site}/login`, {
+        signal: AbortSignal.timeout(2000),
+      });
+      await response.body?.cancel();
+      return response.ok;
+    },
+    "Next.js did not start",
+    45000,
+  );
+  return site;
+}
+
+async function startBrowser(context, site) {
+  const browserPath = chromium();
+  assert(browserPath, "Set BROWSER_PATH to a Chromium browser executable.");
+  const tempRoot = await realpath(tmpdir());
+  const profile = await mkdtemp(join(tempRoot, "house-whatsapp-test-"));
+  const browser = spawn(
+    browserPath,
+    [
+      "--headless",
+      "--disable-gpu",
+      "--disable-background-networking",
+      "--disable-extensions",
+      "--no-first-run",
+      "--remote-debugging-port=0",
+      `--user-data-dir=${profile}`,
+      "about:blank",
+    ],
+    { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] },
+  );
+  browser.stderr.resume();
+  context.after(async () => {
+    browser.kill();
+    if (browser.exitCode === null && browser.signalCode === null) {
+      await once(browser, "exit", {
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {});
+    }
+    const target = await realpath(profile).catch(() => null);
+    if (
+      target &&
+      dirname(target) === tempRoot &&
+      basename(target).startsWith("house-whatsapp-test-")
+    ) {
+      await rm(target, { recursive: true, force: true, maxRetries: 5 }).catch(
+        () => {},
+      );
+    }
+  });
+  const debugUrl = await eventually(async () => {
+    const [debugPort] = (
+      await readFile(join(profile, "DevToolsActivePort"), "utf8")
+    ).split(/\r?\n/);
+    const tabs = await (
+      await fetch(`http://127.0.0.1:${debugPort}/json/list`, {
+        signal: AbortSignal.timeout(1000),
+      })
+    ).json();
+    return tabs.find((tab) => tab.type === "page")?.webSocketDebuggerUrl;
+  }, "Chromium did not expose a DevTools page");
+  const cmd = await connect(debugUrl, context.after.bind(context));
+  const evaluate = async (expression) => {
+    const evaluated = await cmd("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (evaluated.exceptionDetails)
+      throw new Error(
+        evaluated.exceptionDetails.exception?.description ??
+          "Browser evaluation failed",
+      );
+    return evaluated.result.value;
+  };
+  const text = (value, timeout) =>
+    eventually(
+      () =>
+        evaluate(`document.body?.innerText.includes(${JSON.stringify(value)})`),
+      `Expected to see ${value}`,
+      timeout,
+    );
+  const selector = (value) =>
+    eventually(
+      () => evaluate(`!!document.querySelector(${JSON.stringify(value)})`),
+      `Missing element ${value}`,
+    );
+  const click = async (value) => {
+    await selector(value);
+    await evaluate(`document.querySelector(${JSON.stringify(value)}).click()`);
+  };
+  const clickText = (value) =>
+    eventually(
+      () =>
+        evaluate(`
+    (() => {
+      const button = [...document.querySelectorAll('button')].find((el) => el.innerText.trim() === ${JSON.stringify(value)} && !el.disabled && el.getClientRects().length);
+      if (!button) return false;
+      button.click();
+      return true;
+    })()`),
+      `Button unavailable: ${value}`,
+    );
+  const set = async (selectorText, value) => {
+    await selector(selectorText);
+    await evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selectorText)});
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, ${JSON.stringify(value)});
+      el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+    })()`);
+  };
+  const visit = (route) => cmd("Page.navigate", { url: site + route });
+  const viewport = (width) =>
+    cmd("Emulation.setDeviceMetricsOverride", {
+      width,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+  return {
+    cmd,
+    evaluate,
+    text,
+    selector,
+    click,
+    clickText,
+    set,
+    visit,
+    viewport,
+  };
+}
+
 test(
   "the authenticated inbox works through Next.js on desktop, tablet and mobile",
   { timeout: 180000 },
   async (context) => {
-    const browserPath = chromium();
-    assert(browserPath, "Set BROWSER_PATH to a Chromium browser executable.");
     const { endpoint, state } = createInboxFixture();
     const backendPort = await listen(endpoint);
     context.after(() => {
       endpoint.closeAllConnections();
       endpoint.close();
     });
-    const reserved = createServer();
-    const port = await listen(reserved);
-    await new Promise((resolve) => reserved.close(resolve));
-    const site = `http://127.0.0.1:${port}`;
-    const cwd = fileURLToPath(new URL("../", import.meta.url));
-    const next = spawn(
-      process.execPath,
-      [
-        fileURLToPath(import.meta.resolve("next/dist/bin/next")),
-        "dev",
-        "-H",
-        "127.0.0.1",
-        "-p",
-        String(port),
-      ],
-      {
-        cwd,
-        windowsHide: true,
-        stdio: ["ignore", "ignore", "pipe"],
-        env: {
-          ...process.env,
-          API_INTERNAL_URL: `http://127.0.0.1:${backendPort}`,
-          NEXT_TELEMETRY_DISABLED: "1",
-        },
-      },
-    );
-    next.stderr.resume();
-    context.after(() => {
-      if (next.exitCode !== null || next.signalCode !== null) return;
-      if (process.platform === "win32" && next.pid) {
-        try {
-          execFileSync("taskkill.exe", ["/PID", String(next.pid), "/T", "/F"], {
-            windowsHide: true,
-            stdio: "ignore",
-          });
-          return;
-        } catch {
-          // The process may have exited while the test was cleaning up.
-        }
-      }
-      next.kill();
-    });
-    await eventually(
-      async () => {
-        const response = await fetch(`${site}/login`, {
-          signal: AbortSignal.timeout(2000),
-        });
-        await response.body?.cancel();
-        return response.ok;
-      },
-      "Next.js did not start",
-      45000,
-    );
-
+    const site = await startWeb(context, backendPort);
+    const {
+      cmd,
+      evaluate,
+      text,
+      selector,
+      click,
+      clickText,
+      set,
+      visit,
+      viewport,
+    } = await startBrowser(context, site);
     const agent = { headers: { cookie: "inbox_fixture=agent" } };
     const viewer = { headers: { cookie: "inbox_fixture=viewer" } };
     assert.equal((await fetch(`${site}/whatsapp`, viewer)).status, 404);
@@ -149,113 +288,6 @@ test(
       (await fetch(`${site}/api/crm/whatsapp/conversations`, viewer)).status,
       403,
     );
-
-    const tempRoot = await realpath(tmpdir());
-    const profile = await mkdtemp(join(tempRoot, "house-whatsapp-test-"));
-    const browser = spawn(
-      browserPath,
-      [
-        "--headless",
-        "--disable-gpu",
-        "--disable-background-networking",
-        "--disable-extensions",
-        "--no-first-run",
-        "--remote-debugging-port=0",
-        `--user-data-dir=${profile}`,
-        "about:blank",
-      ],
-      { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] },
-    );
-    browser.stderr.resume();
-    context.after(async () => {
-      browser.kill();
-      if (browser.exitCode === null && browser.signalCode === null) {
-        await once(browser, "exit", {
-          signal: AbortSignal.timeout(4000),
-        }).catch(() => {});
-      }
-      const target = await realpath(profile).catch(() => null);
-      if (
-        target &&
-        dirname(target) === tempRoot &&
-        basename(target).startsWith("house-whatsapp-test-")
-      ) {
-        await rm(target, { recursive: true, force: true, maxRetries: 5 }).catch(
-          () => {},
-        );
-      }
-    });
-    const debugUrl = await eventually(async () => {
-      const [debugPort] = (
-        await readFile(join(profile, "DevToolsActivePort"), "utf8")
-      ).split(/\r?\n/);
-      const tabs = await (
-        await fetch(`http://127.0.0.1:${debugPort}/json/list`, {
-          signal: AbortSignal.timeout(1000),
-        })
-      ).json();
-      return tabs.find((tab) => tab.type === "page")?.webSocketDebuggerUrl;
-    }, "Chromium did not expose a DevTools page");
-    const cmd = await connect(debugUrl, context.after.bind(context));
-    const evaluate = async (expression) => {
-      const evaluated = await cmd("Runtime.evaluate", {
-        expression,
-        returnByValue: true,
-      });
-      if (evaluated.exceptionDetails)
-        throw new Error(
-          evaluated.exceptionDetails.exception?.description ??
-            "Browser evaluation failed",
-        );
-      return evaluated.result.value;
-    };
-    const text = (value) =>
-      eventually(
-        () =>
-          evaluate(
-            `document.body?.innerText.includes(${JSON.stringify(value)})`,
-          ),
-        `Expected to see ${value}`,
-      );
-    const selector = (value) =>
-      eventually(
-        () => evaluate(`!!document.querySelector(${JSON.stringify(value)})`),
-        `Missing element ${value}`,
-      );
-    const click = async (value) => {
-      await selector(value);
-      await evaluate(
-        `document.querySelector(${JSON.stringify(value)}).click()`,
-      );
-    };
-    const clickText = (value) =>
-      eventually(
-        () =>
-          evaluate(`
-    (() => {
-      const button = [...document.querySelectorAll('button')].find((el) => el.innerText.trim() === ${JSON.stringify(value)} && !el.disabled && el.getClientRects().length);
-      if (!button) return false;
-      button.click();
-      return true;
-    })()`),
-        `Button unavailable: ${value}`,
-      );
-    const set = async (selectorText, value) => {
-      await selector(selectorText);
-      await evaluate(`(() => {
-      const el = document.querySelector(${JSON.stringify(selectorText)});
-      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, ${JSON.stringify(value)});
-      el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
-    })()`);
-    };
-    const visit = (route) => cmd("Page.navigate", { url: site + route });
-    const viewport = (width) =>
-      cmd("Emulation.setDeviceMetricsOverride", {
-        width,
-        height: 900,
-        deviceScaleFactor: 1,
-        mobile: false,
-      });
     const session = (role) =>
       cmd("Network.setCookie", {
         url: site,
@@ -343,10 +375,111 @@ test(
           ),
         "Sidebar unread count did not refresh",
       );
+      const arrivals = (index, providerTimestamp) => ({
+        id: `c519c001-1e95-4cc9-8b2d-${String(100 + index).padStart(12, "0")}`,
+        content: `Polling enquiry ${index} ${"Property details ".repeat(40)}`,
+        receivedAt: new Date().toISOString(),
+        providerTimestamp,
+      });
+      state.live.push(
+        arrivals(1, "2026-01-03T11:00:00.000Z"),
+        ...Array.from({ length: 6 }, (_, index) =>
+          arrivals(index + 2, `2026-01-03T13:0${index}:00.000Z`),
+        ),
+      );
+      await text("Polling enquiry 7", 25_000);
+      await eventually(
+        () =>
+          evaluate(
+            `document.querySelector('nav a[href="/whatsapp"]').textContent.includes('8 unread messages')`,
+          ),
+        "The badge did not poll for new unread messages",
+        25_000,
+      );
+      assert.equal(
+        await evaluate(
+          `document.body.innerText.includes('new WhatsApp messages received')`,
+        ),
+        false,
+      );
+      const timeline = `document.querySelector('[aria-label="Message timeline"]')`;
+      assert.equal(
+        await evaluate(
+          `${timeline}.querySelectorAll('[data-message-id]').length`,
+        ),
+        10,
+      );
+      assert(
+        await evaluate(
+          `${timeline}.innerText.indexOf('Polling enquiry 1') < ${timeline}.innerText.indexOf('Viewing enquiry')`,
+        ),
+      );
+      assert(
+        await evaluate(
+          `${timeline}.scrollHeight - ${timeline}.scrollTop - ${timeline}.clientHeight <= 64`,
+        ),
+      );
+      await evaluate(`${timeline}.scrollTop = 0`);
+      const anchor = await evaluate(
+        `${timeline}.querySelector('[data-message-id]').getBoundingClientRect().top`,
+      );
+      state.live.push(arrivals(8, "2026-01-03T14:00:00.000Z"));
+      await text("New messages · Jump to latest");
+      assert.equal(
+        await evaluate(
+          `${timeline}.querySelector('[data-message-id]').getBoundingClientRect().top`,
+        ),
+        anchor,
+      );
+      await clickText("New messages · Jump to latest");
+      assert(
+        await evaluate(
+          `${timeline}.scrollHeight - ${timeline}.scrollTop - ${timeline}.clientHeight <= 64`,
+        ),
+      );
+      state.delayAlphaSync = true;
+      const syncStart = state.calls.length;
+      state.live.push(arrivals(9, "2026-01-03T14:01:00.000Z"));
+      await eventually(
+        () =>
+          state.calls
+            .slice(syncStart)
+            .some(
+              ({ path }) =>
+                path === `/whatsapp/conversations/${id.alpha}/messages/sync`,
+            ),
+        "The previous conversation had no polling request in flight",
+      );
+      await click(`a[href="/whatsapp/${id.beta}"]`);
+      await eventually(
+        () =>
+          evaluate(
+            `location.pathname === '/whatsapp/${id.beta}' && ${timeline}?.innerText.includes('Second thread message')`,
+          ),
+        "Second conversation did not replace the previous timeline",
+      );
+      await sleep(1900);
+      assert.equal(
+        await evaluate(`${timeline}.innerText.includes('Polling enquiry 9')`),
+        false,
+      );
+      state.delayAlphaSync = false;
+      await click(`a[href="/whatsapp/${id.alpha}"]`);
+      await eventually(
+        () =>
+          evaluate(
+            `location.pathname === '/whatsapp/${id.alpha}' && ${timeline}?.innerText.includes('Polling enquiry 9')`,
+          ),
+        "Returning to the first conversation did not load its timeline",
+      );
 
       await clickText("Add note");
       await set("#wa-note", "Synthetic internal note");
       await clickText("Save internal note");
+      await eventually(
+        () => !state.noteFails,
+        "The first note submission did not reach the fixture",
+      );
       await text("The service is unavailable. Try again.");
       assert.equal(
         await evaluate(`document.querySelector('#wa-note').value`),
@@ -357,6 +490,20 @@ test(
       assert.deepEqual(
         state.notes.map(({ leadId }) => leadId),
         [id.leadA],
+      );
+      await set("#wa-note", "Draft remains open");
+      state.notes.push({
+        id: "c519c001-1e95-4cc9-8b2d-000000000062",
+        conversationId: id.alpha,
+        leadId: id.leadA,
+        author: { id: "peer", name: "Sample colleague" },
+        content: "Note from another employee",
+        createdAt: new Date().toISOString(),
+      });
+      await text("Note from another employee", 25_000);
+      assert.equal(
+        await evaluate(`document.querySelector('#wa-note').value`),
+        "Draft remains open",
       );
       await set('select[name="assignedTo"]', "agent-2");
       await clickText("Save assignment");
@@ -435,6 +582,10 @@ test(
           note: "Confirmed new enquiry",
         },
       ]);
+      state.resolved.delete(id.review);
+      await text("Review Customer", 30_000);
+      state.resolved.add(id.review);
+      await text("No messages need review", 30_000);
 
       await session("agent");
       await visit("/whatsapp");
@@ -449,18 +600,25 @@ test(
       await selector('button[aria-label="Refresh conversation"]');
       await text("<img src=fixture-untrusted> Viewing enquiry");
       state.conversationDenied = true;
-      await click('button[aria-label="Refresh conversation"]');
       await text("This item is no longer available to you.");
       assert.equal(
-        await evaluate(`document.body.innerText.includes('<img src=fixture-untrusted> Viewing enquiry')`),
+        await evaluate(
+          `document.body.innerText.includes('<img src=fixture-untrusted> Viewing enquiry')`,
+        ),
         false,
       );
-      await eventually(() => evaluate(`!document.querySelector('a[data-thread-id="${id.alpha}"]')`), "Inaccessible conversation remained in the list");
+      await eventually(
+        () =>
+          evaluate(
+            `!document.querySelector('a[data-thread-id="${id.alpha}"]')`,
+          ),
+        "Inaccessible conversation remained in the list",
+      );
       state.expired = true;
-      await click('button[aria-label="Refresh conversations"]');
       await eventually(
         () => evaluate("location.pathname === '/login'"),
         "Expired session was not redirected",
+        25_000,
       );
       assert.equal(
         await evaluate(`document.body.innerText.includes('Sample Customer')`),
@@ -469,5 +627,212 @@ test(
     } finally {
       await cmd("Browser.close").catch(() => {});
     }
+  },
+);
+
+test(
+  "a signed webhook reaches the browser and staff receive live access changes",
+  {
+    timeout: 180000,
+    skip:
+      !process.env.TEST_DATABASE_URL &&
+      "Set TEST_DATABASE_URL to enable the PostgreSQL browser workflow",
+  },
+  async (context) => {
+    const adminUrl = new URL(process.env.TEST_DATABASE_URL);
+    assert(
+      ["127.0.0.1", "localhost", "[::1]"].includes(adminUrl.hostname),
+      "Browser integration tests require loopback PostgreSQL.",
+    );
+    const { createDatabase, sql } = await import("@house-unlimited/database");
+    const { migrate } = await import("drizzle-orm/node-postgres/migrator");
+    const { NestFactory } = await import("@nestjs/core");
+    const databaseName = `house_unlimited_browser_${randomBytes(8).toString("hex")}`;
+    const admin = createDatabase(adminUrl.href);
+    let database;
+    let created = false;
+    let app;
+    context.after(async () => {
+      try {
+        await app?.close();
+        await database?.pool.end();
+        if (created)
+          await admin.db.execute(
+            sql`DROP DATABASE ${sql.identifier(databaseName)}`,
+          );
+      } finally {
+        await admin.pool.end();
+      }
+    });
+    await admin.db.execute(
+      sql`CREATE DATABASE ${sql.identifier(databaseName)}`,
+    );
+    created = true;
+    const testUrl = new URL(adminUrl);
+    testUrl.pathname = `/${databaseName}`;
+    database = createDatabase(testUrl.href);
+    await migrate(database.db, {
+      migrationsFolder: fileURLToPath(
+        new URL("../../../packages/database/drizzle/", import.meta.url),
+      ),
+    });
+    const port = await reservePort();
+    const site = `http://127.0.0.1:${port}`;
+    const secret = randomBytes(32).toString("hex");
+    const wabaId = "12345678";
+    const phoneNumberId = "87654321";
+    const env = {
+      NODE_ENV: "test",
+      DATABASE_URL: testUrl.href,
+      BETTER_AUTH_URL: site,
+      BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
+      WEB_ORIGIN: site,
+      WHATSAPP_WEBHOOK_ENABLED: "true",
+      WHATSAPP_PROCESSOR_ENABLED: "true",
+      WHATSAPP_APP_SECRET: secret,
+      WHATSAPP_WEBHOOK_VERIFY_TOKEN: randomBytes(24).toString("hex"),
+      WHATSAPP_WABA_ID: wabaId,
+      WHATSAPP_PHONE_NUMBER_ID: phoneNumberId,
+    };
+    const prior = Object.fromEntries(
+      Object.keys(env).map((name) => [name, process.env[name]]),
+    );
+    const password = randomBytes(20).toString("hex");
+    let agentId;
+    try {
+      Object.assign(process.env, env);
+      const { AppModule } = await import("../../api/dist/app.module.js");
+      const { configureHttp } = await import("../../api/dist/config/http.js");
+      const { AuthService } =
+        await import("../../api/dist/auth/auth.service.js");
+      app = await NestFactory.create(AppModule, {
+        bodyParser: false,
+        logger: false,
+        abortOnError: false,
+      });
+      configureHttp(app);
+      await app.listen(0, "127.0.0.1");
+      for (const [role, name, email] of [
+        ["sales_manager", "Integration Manager", "manager@example.test"],
+        ["sales_executive", "Integration Representative", "agent@example.test"],
+      ]) {
+        const { user } = await app.get(AuthService).auth.api.createUser({
+          body: { email, password, name, role },
+        });
+        if (role === "sales_executive") agentId = user.id;
+      }
+    } finally {
+      for (const [name, value] of Object.entries(prior)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+    const backendPort = app.getHttpServer().address().port;
+    await startWeb(context, backendPort, port);
+    const manager = await startBrowser(context, site);
+    const agent = await startBrowser(context, site);
+    async function login(browser, email) {
+      await browser.viewport(1440);
+      await browser.visit("/login");
+      await browser.selector("#email");
+      const status = await browser.evaluate(`fetch("/api/auth/sign-in/email", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(${JSON.stringify({ email, password, rememberMe: false })})
+      }).then(({ status }) => status)`);
+      assert.equal(
+        status,
+        200,
+        "The real Better Auth login must establish a browser session",
+      );
+      await browser.visit("/dashboard");
+      await browser.text("CRM performance", 45_000);
+      await browser.click('nav a[href="/whatsapp"]');
+      await browser.text("No conversations yet");
+    }
+    await login(manager, "manager@example.test");
+    await login(agent, "agent@example.test");
+    const message = "Synthetic live property enquiry";
+    const payload = JSON.stringify({
+      object: "whatsapp_business_account",
+      entry: [
+        {
+          id: wabaId,
+          changes: [
+            {
+              field: "messages",
+              value: {
+                metadata: { phone_number_id: phoneNumberId },
+                contacts: [
+                  {
+                    wa_id: "12025550170",
+                    profile: { name: "Integration Customer" },
+                  },
+                ],
+                messages: [
+                  {
+                    from: "12025550170",
+                    id: "integration-browser-inbound",
+                    timestamp: String(Math.floor(Date.now() / 1000)),
+                    type: "text",
+                    text: { body: message },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const received = await fetch(
+      `http://127.0.0.1:${backendPort}/webhooks/whatsapp`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(payload).digest("hex")}`,
+        },
+        body: payload,
+      },
+    );
+    assert.equal(received.status, 200);
+    assert.deepEqual(await received.json(), { accepted: 1, duplicates: 0 });
+    await manager.text(message, 25_000);
+    await manager.text("New WhatsApp message received", 25_000);
+    await manager.click("a[data-thread-id]");
+    await manager.text("View CRM lead", 30_000);
+    assert.equal(
+      await agent.evaluate(
+        `document.body.innerText.includes(${JSON.stringify(message)})`,
+      ),
+      false,
+    );
+    await manager.click('input[aria-label="Select unread message 1"]');
+    await manager.clickText("Mark selected as read (1)");
+    await manager.text("Message marked as read.");
+    await manager.clickText("Add note");
+    await manager.set("#wa-note", "Browser integration staff note");
+    await manager.clickText("Save internal note");
+    await manager.text("Internal note saved.");
+    await manager.set('select[name="assignedTo"]', agentId);
+    await manager.clickText("Save assignment");
+    await manager.text("Lead assignment updated.");
+    await agent.text(message, 25_000);
+    await agent.click("a[data-thread-id]");
+    await agent.selector('input[aria-label="Select unread message 1"]');
+    await agent.clickText("Internal notes");
+    await agent.text("Browser integration staff note");
+    await manager.set('select[name="assignedTo"]', "");
+    await manager.clickText("Save assignment");
+    await agent.text("This item is no longer available to you.", 25_000);
+    assert.equal(
+      await agent.evaluate(
+        `document.body.innerText.includes('Browser integration staff note')`,
+      ),
+      false,
+    );
+    await Promise.all(
+      [manager, agent].map(({ cmd }) => cmd("Browser.close").catch(() => {})),
+    );
   },
 );

@@ -278,6 +278,7 @@ export class WhatsAppProcessorService {
         phone,
         message.senderName,
       );
+      await this.conversations.lockForInboxUpdate(tx, message.conversationId);
       await this.conversations.associateVerifiedContact(tx, message.conversationId, contact);
 
       const activeLeads = await tx

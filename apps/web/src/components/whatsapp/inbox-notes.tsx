@@ -10,6 +10,7 @@ import {
   primaryButton,
 } from "@/components/crm/crm-ui";
 import { crmRequest, formatDate } from "@/lib/crm";
+import { inboxIntervals } from "@/lib/inbox-polling";
 import type { Paginated } from "@/lib/crm";
 import { conversationsPath } from "@/lib/whatsapp-inbox";
 import type {
@@ -17,7 +18,12 @@ import type {
   InboxNote,
   LeadSummary,
 } from "@/lib/whatsapp-inbox";
-import { inboxError, isAccessError, useCrmQuery } from "./inbox-data";
+import {
+  inboxError,
+  isAccessError,
+  SyncStatus,
+  useCrmQuery,
+} from "./inbox-data";
 import {
   EmptyState,
   InboxPager,
@@ -30,25 +36,50 @@ import { useInboxWorkspace } from "./inbox-workspace";
 export default function InboxNotes({
   conversation,
   lead,
+  active,
   inputRef,
   onAccessError,
+  onScopeChange,
 }: {
   conversation: ConversationDetails;
   lead?: LeadSummary;
+  active: boolean;
   inputRef: RefObject<HTMLTextAreaElement | null>;
   onAccessError: (error: unknown) => void;
+  onScopeChange: () => void;
 }) {
   const [page, setPage] = useState(1);
   const [revision, setRevision] = useState(0);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const notesPath = `${conversationsPath}/${conversation.id}/notes`;
+  const scope = conversation.leads
+    .map(({ id }) => id)
+    .sort()
+    .join(",");
+  const [draftState, setDraftState] = useState<{
+    scope: string;
+    items: Record<string, string>;
+  }>({
+    scope,
+    items: {},
+  });
+  if (draftState.scope !== scope) {
+    setDraftState({
+      scope,
+      items: Object.fromEntries(
+        conversation.leads.map(({ id }) => [id, draftState.items[id] ?? ""]),
+      ),
+    });
+  }
   const result = useCrmQuery<Paginated<InboxNote>>(
     `${notesPath}?page=${page}`,
     revision,
+    { interval: inboxIntervals.notes, enabled: active, scope },
   );
-  const action = useInboxAction(onAccessError);
+  const action = useInboxAction((error) => {
+    if (isAccessError(error)) onScopeChange();
+  });
   const { staffId, permissions } = useInboxWorkspace();
-  const content = lead ? (drafts[lead.id] ?? "") : "";
+  const content = lead ? (draftState.items[lead.id] ?? "") : "";
   const canWrite =
     lead &&
     (permissions.includes("leads:update:all") ||
@@ -70,7 +101,11 @@ export default function InboxNotes({
           signal,
         }),
       () => {
-        setDrafts((drafts) => ({ ...drafts, [lead.id]: "" }));
+        setDraftState((current) =>
+          current.scope === scope
+            ? { ...current, items: { ...current.items, [lead.id]: "" } }
+            : current,
+        );
         setPage(1);
         setRevision((value) => value + 1);
         return "Internal note saved.";
@@ -101,7 +136,10 @@ export default function InboxNotes({
             className={inputClass}
             onChange={(event) => {
               const value = event.target.value;
-              setDrafts((drafts) => ({ ...drafts, [lead.id]: value }));
+              setDraftState((current) => ({
+                ...current,
+                items: { ...current.items, [lead.id]: value },
+              }));
             }}
           />
           {!!action.error && (
@@ -128,7 +166,11 @@ export default function InboxNotes({
         </p>
       )}
       {!result && <LoadingRows label="Loading notes" />}
-      {!!result?.error && (
+      <SyncStatus
+        status={result?.status}
+        stale={!!result?.data && !!result?.error}
+      />
+      {!!result?.error && !result?.data && (
         <LoadError
           error={result.error}
           retry={() => setRevision((value) => value + 1)}

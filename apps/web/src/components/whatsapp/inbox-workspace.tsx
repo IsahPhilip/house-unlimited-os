@@ -17,9 +17,16 @@ import { inputClass } from "@/components/crm/crm-ui";
 import { formatDate, label, STATUSES } from "@/lib/crm";
 import type { Assignee } from "@/lib/crm";
 import { WHATSAPP_REVIEW_PERMISSIONS } from "@/lib/navigation";
+import { inboxIntervals } from "@/lib/inbox-polling";
 import { conversationListPath, unreadLabel } from "@/lib/whatsapp-inbox";
 import type { ConversationPage, InboxFilters } from "@/lib/whatsapp-inbox";
-import { isAccessError, useCrmQuery, useWhatsAppUnread } from "./inbox-data";
+import {
+  inboxError,
+  isAccessError,
+  SyncStatus,
+  useCrmQuery,
+  useWhatsAppUnread,
+} from "./inbox-data";
 import {
   Avatar,
   EmptyState,
@@ -34,6 +41,7 @@ type WorkspaceContextValue = {
   permissions: readonly string[];
   assignees: ReturnType<typeof useCrmQuery<Assignee[]>>;
   refresh: () => void;
+  showAccessNotice: (error: unknown) => void;
 };
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
@@ -55,16 +63,26 @@ export default function InboxWorkspace({
   const active = useSelectedLayoutSegment();
   const [revision, setRevision] = useState(0);
   const [rejected, setRejected] = useState<unknown>();
+  const [accessNotice, setAccessNotice] = useState("");
   const { refresh: refreshUnread } = useWhatsAppUnread();
   const assignees = useCrmQuery<Assignee[]>(
     permissions.includes("leads:assign") ? "/leads/assignees" : null,
-    revision,
+    0,
+    { interval: inboxIntervals.details, once: true },
   );
 
   const refresh = useCallback(() => {
     setRevision((value) => value + 1);
     refreshUnread();
   }, [refreshUnread]);
+
+  const showAccessNotice = useCallback(
+    (error: unknown) => {
+      setAccessNotice(inboxError(error));
+      refresh();
+    },
+    [refresh],
+  );
 
   const rejectInbox = useCallback(
     (error: unknown) => {
@@ -87,12 +105,20 @@ export default function InboxWorkspace({
 
   return (
     <WorkspaceContext.Provider
-      value={{ staffId, permissions, assignees, refresh }}
+      value={{ staffId, permissions, assignees, refresh, showAccessNotice }}
     >
       <div className="grid min-w-0 overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm md:h-[calc(100dvh-7.5rem)] md:min-h-[420px] md:grid-cols-[minmax(16rem,0.83fr)_minmax(0,2fr)] xl:h-[calc(100dvh-8.5rem)] xl:grid-cols-[minmax(16rem,20rem)_minmax(0,1fr)]">
         <div
           className={`min-h-0 min-w-0 md:block md:border-r md:border-gray-200 ${active ? "hidden" : ""}`}
         >
+          {!active && accessNotice && (
+            <p
+              role="status"
+              className="border-b border-gray-200 px-4 py-2 text-sm text-gray-700"
+            >
+              {accessNotice}
+            </p>
+          )}
           <ConversationList
             active={active}
             revision={revision}
@@ -139,6 +165,7 @@ function ConversationList({
   const result = useCrmQuery<ConversationPage>(
     searchPending ? null : conversationListPath(filters),
     revision,
+    { interval: inboxIntervals.conversations },
   );
   const page = result?.data;
 
@@ -306,7 +333,10 @@ function ConversationList({
       </div>
       <div className="min-h-0 grow md:overflow-y-auto">
         {!result && <LoadingRows label="Loading conversations" />}
-        {!!result?.error && <LoadError error={result.error} retry={refresh} />}
+        <SyncStatus status={result?.status} stale={!!page && !!result?.error} />
+        {!!result?.error && !page && (
+          <LoadError error={result.error} retry={refresh} />
+        )}
         {page?.items.length === 0 && (
           <EmptyState
             title={

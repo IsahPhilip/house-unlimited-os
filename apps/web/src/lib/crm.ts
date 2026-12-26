@@ -281,9 +281,15 @@ export function notifyWorkspaceSessionChange() {
 
 export class CrmRequestError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly retryAfterMs?: number;
+  constructor(
+    status: number,
+    message: string,
+    retryAfterMs?: number,
+  ) {
     super(message);
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
     this.name = "CrmRequestError";
   }
 }
@@ -352,11 +358,18 @@ export async function crmRequest<T>(
         )
         .join("; ");
 
+    const retryAfter = response.headers.get("Retry-After");
+    const retryAfterMs = retryAfter
+      ? /^\d+$/.test(retryAfter)
+        ? Number(retryAfter) * 1_000
+        : Date.parse(retryAfter) - Date.now()
+      : NaN;
     throw new CrmRequestError(
       response.status,
       validationMessage ||
         errorData?.message ||
         "The request could not be completed.",
+      Number.isFinite(retryAfterMs) ? Math.max(0, retryAfterMs) : undefined,
     );
   }
 

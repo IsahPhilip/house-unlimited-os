@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import {
   AudioLines,
   FileText,
@@ -206,7 +206,7 @@ export function useInboxAction(onAccessError?: (error: unknown) => void) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
   const [notice, setNotice] = useState("");
-  useEffect(() => () => controller.current?.abort(), []);
+  useLayoutEffect(() => () => controller.current?.abort(), []);
 
   async function run<T>(
     fn: (signal: AbortSignal) => Promise<T>,

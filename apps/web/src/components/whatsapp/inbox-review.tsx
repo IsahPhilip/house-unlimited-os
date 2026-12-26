@@ -20,9 +20,11 @@ import type {
   ReviewResolution,
   ReviewResult,
 } from "@/lib/whatsapp-inbox";
+import { inboxIntervals } from "@/lib/inbox-polling";
 import {
   inboxError,
   isAccessError,
+  SyncStatus,
   useCrmQuery,
   useWhatsAppUnread,
 } from "./inbox-data";
@@ -55,6 +57,7 @@ export default function InboxReview({ canCreate }: { canCreate: boolean }) {
   const queue = useCrmQuery<Paginated<ReviewItem>>(
     `${reviewPath}?${query}`,
     revision,
+    { interval: inboxIntervals.review },
   );
 
   function refresh() {
@@ -159,7 +162,13 @@ export default function InboxReview({ canCreate }: { canCreate: boolean }) {
             </label>
           </div>
           {!queue && <LoadingRows label="Loading review queue" />}
-          {!!queue?.error && <LoadError error={queue.error} retry={refresh} />}
+          <SyncStatus
+            status={queue?.status}
+            stale={!!queue?.data && !!queue?.error}
+          />
+          {!!queue?.error && !queue?.data && (
+            <LoadError error={queue.error} retry={refresh} />
+          )}
           {queue?.data?.items.length === 0 && (
             <EmptyState
               title={
@@ -257,7 +266,9 @@ function ReviewDetail({
   onClose: () => void;
   onConflict: (error?: unknown) => void;
 }) {
-  const result = useCrmQuery<ReviewItem>(`${reviewPath}/${id}`, revision);
+  const result = useCrmQuery<ReviewItem>(`${reviewPath}/${id}`, revision, {
+    interval: inboxIntervals.review,
+  });
   const heading = useRef<HTMLHeadingElement>(null);
   const loaded = Boolean(result?.data);
   useEffect(() => {
@@ -277,7 +288,11 @@ function ReviewDetail({
         <ArrowLeft size={15} aria-hidden="true" /> Back to review queue
       </button>
       {!result && <LoadingRows label="Loading review message" />}
-      {!!result?.error && (
+      <SyncStatus
+        status={result?.status}
+        stale={!!result?.data && !!result?.error}
+      />
+      {!!result?.error && !result?.data && (
         <>
           <LoadError
             error={result.error}

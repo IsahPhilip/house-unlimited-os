@@ -20,6 +20,8 @@ import {
   inboxNoteInput,
   markReadInput,
   messageQuery,
+  messageSyncQuery,
+  unreadQuery,
 } from './whatsapp-inbox.validation.js';
 import { WhatsAppInboxDatabaseFilter } from './whatsapp-inbox-database.filter.js';
 
@@ -38,8 +40,11 @@ export class WhatsAppInboxController {
   }
 
   @Get('unread-count')
-  unread(@Req() request: StaffRequest) {
-    return this.inbox.getUnreadCounts(request.staff!);
+  unread(@Req() request: StaffRequest, @Query() query: unknown) {
+    return this.inbox.getUnreadCounts(
+      request.staff!,
+      validate(unreadQuery, query),
+    );
   }
 
   @Get(':id')
@@ -57,6 +62,19 @@ export class WhatsAppInboxController {
       request.staff!,
       id,
       validate(messageQuery, query),
+    );
+  }
+
+  @Get(':id/messages/sync')
+  syncMessages(
+    @Req() request: StaffRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: unknown,
+  ) {
+    return this.inbox.syncMessages(
+      request.staff!,
+      id,
+      validate(messageSyncQuery, query),
     );
   }
 

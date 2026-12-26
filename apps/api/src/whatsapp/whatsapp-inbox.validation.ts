@@ -43,6 +43,21 @@ export const messageQuery = z.strictObject({
   limit: paginationSchema.shape.limit.default(30),
 });
 
+export const messageSyncQuery = messageQuery.extend({
+  known: z
+    .string()
+    .max(3700)
+    .transform((value) => value.split(','))
+    .pipe(z.array(messageId).max(100))
+    .optional(),
+  validateOnly: flag,
+});
+
+export const unreadQuery = z.strictObject({
+  notifications: flag,
+  since: z.iso.datetime().optional(),
+});
+
 const cursorSchema = z.strictObject({
   conversationId: messageId,
   providerTimestamp: z.iso.datetime({ precision: 6 }),
@@ -50,17 +65,33 @@ const cursorSchema = z.strictObject({
   id: messageId,
 });
 
-type MessageCursor = z.output<typeof cursorSchema>;
+const syncCursorSchema = cursorSchema
+  .pick({ conversationId: true, id: true })
+  .extend({ changedAt: z.iso.datetime({ precision: 6 }) });
 
-export function encodeMessageCursor(cursor: MessageCursor) {
+export function encodeMessageCursor(
+  cursor: z.output<typeof cursorSchema | typeof syncCursorSchema>,
+) {
   return Buffer.from(JSON.stringify(cursor)).toString('base64url');
 }
 
 export function decodeMessageCursor(cursor: string, conversationId: string) {
+  return decodeCursor(cursorSchema, cursor, conversationId);
+}
+
+export function decodeSyncCursor(cursor: string, conversationId: string) {
+  return decodeCursor(syncCursorSchema, cursor, conversationId);
+}
+
+function decodeCursor<T extends { conversationId: string }>(
+  validator: z.ZodType<T>,
+  cursor: string,
+  conversationId: string,
+) {
   try {
     const raw = Buffer.from(cursor, 'base64url');
     if (raw.toString('base64url') === cursor) {
-      const value = cursorSchema.safeParse(JSON.parse(raw.toString('utf8')));
+      const value = validator.safeParse(JSON.parse(raw.toString('utf8')));
       if (
         value.success &&
         value.data.conversationId === conversationId.toLowerCase()
@@ -108,6 +139,8 @@ export const resolveReviewInput = z.discriminatedUnion('action', [
 
 export type ConversationQuery = z.output<typeof conversationQuery>;
 export type MessageQuery = z.output<typeof messageQuery>;
+export type MessageSyncQuery = z.output<typeof messageSyncQuery>;
+export type UnreadQuery = z.output<typeof unreadQuery>;
 export type InboxNoteInput = z.output<typeof inboxNoteInput>;
 export type ReviewQuery = z.output<typeof reviewQuery>;
 export type ResolveReviewInput = z.output<typeof resolveReviewInput>;

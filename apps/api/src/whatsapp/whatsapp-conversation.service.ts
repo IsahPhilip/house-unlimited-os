@@ -137,6 +137,15 @@ export class WhatsAppConversationService {
       );
   }
 
+  async lockForInboxUpdate(tx: Transaction, conversationId: string | null) {
+    if (!conversationId) return;
+    await tx
+      .select({ id: conversations.id })
+      .from(conversations)
+      .where(eq(conversations.id, conversationId))
+      .for('no key update');
+  }
+
   async backfill(db: Database) {
     const [{ total }] = await db
       .select({ total: count() })

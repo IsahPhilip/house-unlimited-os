@@ -39,7 +39,9 @@ See the [WhatsApp inbox API reference](docs/whatsapp-inbox-api.md) for the Phase
 
 ## WhatsApp inbox interface
 
-Open **WhatsApp Inbox** in the workspace sidebar. Staff with CRM lead read access can open `/whatsapp` and `/whatsapp/:id`. Authorized managers can open `/whatsapp/review` from the inbox. The sidebar badge refreshes after inbox changes and when the inbox is refreshed. In a conversation, select the messages you’ve read and choose **Mark selected as read**.
+Open **WhatsApp Inbox** in the workspace sidebar. Staff with CRM lead read access can open `/whatsapp` and `/whatsapp/:id`. Authorized managers can open `/whatsapp/review` from the inbox. The inbox and the sidebar unread badge refresh automatically. In a conversation, select the messages you’ve read and choose **Mark selected as read**.
+
+Apply migration `0007_whatsapp_inbox_sync` to the intended environment before running the Phase 7D.4 API. Existing messages remain available through normal history pagination. See the [sync API and Meta test-number procedure](docs/whatsapp-inbox-api.md#manual-verification-with-the-meta-test-number).
 
 Run the frontend checks from the repository root:
 
@@ -55,4 +57,4 @@ For the browser test, use an installed Chromium browser. Set `BROWSER_PATH` if i
 npm run test:browser --workspace house-unlimited-crm
 ```
 
-The browser test starts the web app on loopback and uses synthetic API responses. It exercises the same-origin rewrites without a database connection. To use the actual inbox locally, start the API and web workspaces as described above and sign in with an authorized staff account.
+The browser suite starts the web app on loopback. Its first test uses synthetic API responses. To also run the signed-webhook workflow against the real API, build the database and API workspaces, then run the same command with `TEST_DATABASE_URL` set in the current shell to a loopback PostgreSQL instance with database creation permissions. The test migrates and drops its own disposable database.

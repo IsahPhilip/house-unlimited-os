@@ -87,6 +87,8 @@ export function createInboxFixture() {
     conversationDenied: false,
     expired: false,
     assignedTo: "agent",
+    live: [],
+    delayAlphaSync: false,
   };
   const endpoint = createServer(async (req, res) => {
     try {
@@ -116,7 +118,7 @@ export function createInboxFixture() {
         limit: 20,
       });
       const counts = () => ({
-        unreadMessages: 2 - state.marked.length,
+        unreadMessages: 2 + state.live.length - state.marked.length,
         unreadConversations: 1,
         assignedUnreadMessages: 2 - state.marked.length,
         assignedToMeUnreadMessages: manager ? 0 : 2 - state.marked.length,
@@ -217,8 +219,24 @@ export function createInboxFixture() {
             state.assignedTo === "agent-2" ? "Second Agent" : "Sample Agent",
         });
       }
-      if (path === "/whatsapp/conversations/unread-count")
-        return reply(200, counts());
+      if (path === "/whatsapp/conversations/unread-count") {
+        const since = url.searchParams.get("since");
+        return reply(200, {
+          ...counts(),
+          notifications: {
+            asOf: new Date().toISOString(),
+            items: since
+              ? state.live
+                  .filter((item) => item.receivedAt >= since)
+                  .map((item) => ({
+                    id: item.id,
+                    receivedAt: item.receivedAt,
+                    conversationId: id.alpha,
+                  }))
+              : [],
+          },
+        });
+      }
       if (path === "/whatsapp/conversations") {
         const search = url.searchParams.get("q");
         if (search === "slow") {
@@ -233,7 +251,12 @@ export function createInboxFixture() {
             ? page([beta], 21)
             : page(
                 [
-                  { ...alpha, unreadCount: counts().unreadMessages },
+                  {
+                    ...alpha,
+                    unreadCount: counts().unreadMessages,
+                    latestMessagePreview:
+                      state.live.at(-1)?.content ?? alpha.latestMessagePreview,
+                  },
                   ...(search ? [] : [beta]),
                 ],
                 search ? 1 : 21,
@@ -241,7 +264,7 @@ export function createInboxFixture() {
         );
       }
       const route =
-        /^\/whatsapp\/conversations\/([^/]+)(?:\/(messages|read|notes))?$/.exec(
+        /^\/whatsapp\/conversations\/([^/]+)(?:\/(messages(?:\/sync)?|read|notes))?$/.exec(
           path,
         );
       if (route) {
@@ -269,19 +292,63 @@ export function createInboxFixture() {
             },
           });
         }
-        if (action === "messages") {
+        if (action === "messages" || action === "messages/sync") {
           const itemId = conversationId === id.alpha ? id.read : uuid(24);
           const message = (messageId, content, messageType = "text") => ({
             id: messageId,
             messageType,
             content,
             receivedAt: timestamp,
-            providerTimestamp: timestamp,
+            providerTimestamp:
+              messageId === id.older ? "2026-01-03T10:00:00.000Z" : timestamp,
             leadId: id.leadA,
             read: state.marked.includes(messageId) || messageId === id.older,
-            readAt: null,
+            readAt:
+              state.marked.includes(messageId) || messageId === id.older
+                ? timestamp
+                : null,
             media: messageType === "image" ? { type: "image" } : null,
           });
+          const latest = [
+            message(
+              itemId,
+              conversationId === id.alpha
+                ? "<img src=fixture-untrusted> Viewing enquiry"
+                : "Second thread message",
+            ),
+            message(id.image, null, "image"),
+          ];
+          const live = conversationId === id.alpha ? state.live : [];
+          const itemAt = live.map(
+            ({ id, content, receivedAt, providerTimestamp }) => ({
+              ...message(id, content),
+              receivedAt,
+              providerTimestamp,
+            }),
+          );
+          if (action === "messages/sync") {
+            if (state.delayAlphaSync && conversationId === id.alpha)
+              await sleep(1800);
+            const cursor = Number(url.searchParams.get("cursor") ?? 0);
+            const knownIds = new Set(
+              url.searchParams.get("known")?.split(",") ?? [],
+            );
+            const next = Math.min(cursor + 1, itemAt.length);
+            const validateOnly =
+              url.searchParams.get("validateOnly") === "true";
+            return reply(200, {
+              items: validateOnly ? [] : itemAt.slice(cursor, next),
+              cursor: String(next),
+              hasMore: !validateOnly && next < itemAt.length,
+              known: [
+                ...latest,
+                message(id.older, "Earlier appointment"),
+                ...itemAt,
+              ]
+                .filter(({ id }) => knownIds.has(id))
+                .map(({ id, leadId, readAt }) => ({ id, leadId, readAt })),
+            });
+          }
           return reply(
             200,
             url.searchParams.has("cursor")
@@ -290,16 +357,9 @@ export function createInboxFixture() {
                   nextCursor: null,
                 }
               : {
-                  items: [
-                    message(
-                      itemId,
-                      conversationId === id.alpha
-                        ? "<img src=fixture-untrusted> Viewing enquiry"
-                        : "Second thread message",
-                    ),
-                    message(id.image, null, "image"),
-                  ],
+                  items: [...latest, ...itemAt],
                   nextCursor: "older-fixture",
+                  syncCursor: String(itemAt.length),
                 },
           );
         }

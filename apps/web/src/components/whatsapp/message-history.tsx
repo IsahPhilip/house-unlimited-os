@@ -9,14 +9,29 @@ import {
   secondaryButton,
 } from "@/components/crm/crm-ui";
 import { crmRequest, formatDate } from "@/lib/crm";
+import { inboxIntervals } from "@/lib/inbox-polling";
 import {
   conversationsPath,
   historyPath,
+  mergeMessages,
   messageReadIds,
-  prependMessages,
+  messageSyncPath,
 } from "@/lib/whatsapp-inbox";
-import type { MessagePage, ReadResult } from "@/lib/whatsapp-inbox";
-import { inboxError, isAccessError, useCrmQuery } from "./inbox-data";
+import type {
+  KnownMessage,
+  Message,
+  MessagePage,
+  MessageSync,
+  ReadResult,
+} from "@/lib/whatsapp-inbox";
+import {
+  inboxError,
+  isAccessError,
+  SyncStatus,
+  useCrmQuery,
+  useInboxPolling,
+  useWhatsAppUnread,
+} from "./inbox-data";
 import {
   EmptyState,
   LoadError,
@@ -38,16 +53,21 @@ const timeLabel = new Intl.DateTimeFormat("en-NG", {
 export default function MessageHistory({
   conversationId,
   active,
+  refreshRevision,
   onAccessError,
+  onScopeChange,
 }: {
   conversationId: string;
   active: boolean;
+  refreshRevision: number;
   onAccessError: (error: unknown) => void;
+  onScopeChange: () => void;
 }) {
   const [revision, setRevision] = useState(0);
   const result = useCrmQuery<MessagePage>(
     historyPath(conversationId),
     revision,
+    { interval: inboxIntervals.messages, enabled: active, once: true },
   );
 
   useEffect(() => {
@@ -61,13 +81,21 @@ export default function MessageHistory({
         retry={() => setRevision((value) => value + 1)}
       />
     );
-  if (!result?.data) return <LoadingRows label="Loading message history" />;
+  if (!result?.data)
+    return (
+      <>
+        <SyncStatus status={result?.status} />
+        <LoadingRows label="Loading message history" />
+      </>
+    );
   return (
     <LoadedHistory
       conversationId={conversationId}
       initial={result.data}
       active={active}
+      refreshRevision={refreshRevision}
       onAccessError={onAccessError}
+      onScopeChange={onScopeChange}
     />
   );
 }
@@ -76,12 +104,16 @@ function LoadedHistory({
   conversationId,
   initial,
   active,
+  refreshRevision,
   onAccessError,
+  onScopeChange,
 }: {
   conversationId: string;
   initial: MessagePage;
   active: boolean;
+  refreshRevision: number;
   onAccessError: (error: unknown) => void;
+  onScopeChange: () => void;
 }) {
   const [messages, setMessages] = useState(initial.items);
   const [cursor, setCursor] = useState(initial.nextCursor);
@@ -89,25 +121,183 @@ function LoadedHistory({
     () => new Set(),
   );
   const { refresh } = useInboxWorkspace();
+  const { setUnread, watchConversation } = useWhatsAppUnread();
   const older = useInboxAction(onAccessError);
-  const read = useInboxAction(onAccessError);
+  const read = useInboxAction((error) => {
+    if (isAccessError(error)) onScopeChange();
+  });
   const scroll = useRef<HTMLDivElement>(null);
-  const anchor = useRef<{ height: number; top: number } | null>(null);
+  const anchor = useRef<{ id: string; top: number } | "bottom" | null>(null);
+  const liveCursor = useRef(initial.syncCursor ?? null);
+  const [hasNewMessages, setHasNewMessages] = useState(false);
+  const [syncError, setSyncError] = useState<unknown>();
   const opened = useRef(false);
   const ids = messageReadIds(selected, messages);
+
+  function isNearLatest() {
+    const panel = scroll.current;
+    return (
+      !!panel &&
+      panel.clientHeight > 0 &&
+      panel.scrollHeight - panel.scrollTop - panel.clientHeight <= 64
+    );
+  }
+
+  function preservePosition(follow = false) {
+    const panel = scroll.current;
+    if (!panel?.clientHeight) return;
+    if (follow && isNearLatest()) {
+      anchor.current = "bottom";
+      return;
+    }
+    const top = panel.getBoundingClientRect().top;
+    const first = [
+      ...panel.querySelectorAll<HTMLElement>("[data-message-id]"),
+    ].find((item) => item.getBoundingClientRect().bottom > top);
+    anchor.current = first?.dataset.messageId
+      ? { id: first.dataset.messageId, top: first.getBoundingClientRect().top }
+      : null;
+  }
 
   useLayoutEffect(() => {
     const panel = scroll.current;
     if (!panel || !active || !panel.clientHeight) return;
-    if (anchor.current) {
-      panel.scrollTop =
-        anchor.current.top + panel.scrollHeight - anchor.current.height;
-      anchor.current = null;
-    } else if (!opened.current) {
+    if (anchor.current === "bottom" || !opened.current) {
       panel.scrollTop = panel.scrollHeight;
       opened.current = true;
+    } else if (anchor.current) {
+      const item = panel.querySelector<HTMLElement>(
+        `[data-message-id="${CSS.escape(anchor.current.id)}"]`,
+      );
+      if (item)
+        panel.scrollTop +=
+          item.getBoundingClientRect().top - anchor.current.top;
     }
+    anchor.current = null;
   }, [messages, active]);
+
+  useLayoutEffect(() => {
+    if (!active) return;
+    const panel = scroll.current;
+    const updateWatch = () => {
+      const near = isNearLatest();
+      watchConversation(conversationId, near);
+      if (near) setHasNewMessages(false);
+    };
+    panel?.addEventListener("scroll", updateWatch, { passive: true });
+    window.addEventListener("resize", updateWatch);
+    updateWatch();
+    return () => {
+      panel?.removeEventListener("scroll", updateWatch);
+      window.removeEventListener("resize", updateWatch);
+      watchConversation(conversationId, false);
+    };
+  }, [conversationId, active, watchConversation]);
+
+  const status = useInboxPolling(
+    inboxIntervals.messages,
+    active && !older.busy && !read.busy,
+    refreshRevision,
+    async (signal) => {
+      const cached = messages.map(({ id }) => id);
+      const previousIds = new Set(cached);
+      const confirmed = new Map<string, KnownMessage>();
+      function confirm(ids: string[], known: KnownMessage[]) {
+        for (const message of known) confirmed.set(message.id, message);
+        const allowed = new Set(known.map(({ id }) => id));
+        const revoked = new Set(ids.filter((id) => !allowed.has(id)));
+        if (!revoked.size) return;
+        preservePosition();
+        setMessages((current) => current.filter(({ id }) => !revoked.has(id)));
+        setSelected(
+          (current) => new Set([...current].filter((id) => !revoked.has(id))),
+        );
+      }
+      const incoming = new Map<string, Message>();
+      let next = liveCursor.current;
+      let more = true;
+      let pages = 0;
+      // Bound work per poll even if many pages arrived while the inbox was closed.
+      while (pages < 5 && more) {
+        const checking = pages === 0 ? cached.slice(0, 100) : [];
+        const update = await crmRequest<MessageSync>(
+          messageSyncPath(conversationId, next, checking),
+          { signal },
+        );
+        confirm(checking, update.known);
+        for (const message of update.items) incoming.set(message.id, message);
+        next = update.cursor;
+        more = update.hasMore;
+        pages++;
+      }
+      // A multi-page response spans snapshots. Check the combined set after catching up.
+      const recheck =
+        pages > 1
+          ? [...new Set([...cached, ...incoming.keys()])]
+          : cached.slice(100);
+      if (pages > 1) confirmed.clear();
+      for (let index = 0; index < recheck.length; index += 100) {
+        const checking = recheck.slice(index, index + 100);
+        const update = await crmRequest<MessageSync>(
+          messageSyncPath(conversationId, null, checking, true),
+          { signal },
+        );
+        confirm(checking, update.known);
+      }
+      signal.throwIfAborted();
+      liveCursor.current = next;
+      setSyncError(undefined);
+      function applyMetadata(message: Message, actual: KnownMessage) {
+        if (
+          message.readAt === actual.readAt &&
+          message.leadId === actual.leadId &&
+          message.processingStatus === actual.processingStatus
+        )
+          return message;
+        return {
+          ...message,
+          ...actual,
+          read: actual.readAt !== null,
+          processingStatus: actual.processingStatus,
+        };
+      }
+      const checked = messages.flatMap((message) => {
+        const actual = confirmed.get(message.id);
+        return actual ? [applyMetadata(message, actual)] : [];
+      });
+      const updates = [...incoming.values()].flatMap((message) => {
+        const actual = confirmed.get(message.id);
+        if (actual) return [applyMetadata(message, actual)];
+        return pages === 1 && !previousIds.has(message.id) ? [message] : [];
+      });
+      if (
+        updates.length ||
+        checked.length !== messages.length ||
+        checked.some((item, index) => item !== messages[index])
+      ) {
+        const hasNew = updates.some(({ id }) => !previousIds.has(id));
+        if (hasNew && !isNearLatest()) setHasNewMessages(true);
+        preservePosition(hasNew);
+        setMessages(mergeMessages(checked, updates));
+      }
+      if (checked.length !== messages.length) onScopeChange();
+      setSelected((current) => {
+        const remaining = [...current].filter(
+          (id) => confirmed.has(id) && !confirmed.get(id)?.readAt,
+        );
+        return remaining.length === current.size ? current : new Set(remaining);
+      });
+    },
+    (error, retrying) => {
+      if (!retrying) {
+        setMessages([]);
+        setCursor(null);
+        setSelected(new Set());
+        setSyncError(error);
+        onAccessError(error);
+      }
+    },
+  );
 
   function loadOlder() {
     if (!cursor) return;
@@ -117,10 +307,8 @@ function LoadedHistory({
           signal,
         }),
       (page) => {
-        const panel = scroll.current;
-        if (panel?.clientHeight)
-          anchor.current = { height: panel.scrollHeight, top: panel.scrollTop };
-        setMessages((current) => prependMessages(page.items, current));
+        preservePosition();
+        setMessages((current) => mergeMessages(current, page.items));
         setCursor(page.nextCursor);
       },
     );
@@ -135,7 +323,7 @@ function LoadedHistory({
           body: JSON.stringify({ messageIds: ids }),
           signal,
         }),
-      () => {
+      ({ totals }) => {
         const updated = new Set(ids);
         setMessages((current) =>
           current.map((message) =>
@@ -143,6 +331,7 @@ function LoadedHistory({
           ),
         );
         setSelected(new Set());
+        setUnread(totals.unreadMessages);
         refresh();
         return ids.length === 1
           ? "Message marked as read."
@@ -188,7 +377,7 @@ function LoadedHistory({
                 !previous ||
                 day !== dayLabel.format(new Date(previous.providerTimestamp));
               return (
-                <li key={message.id}>
+                <li key={message.id} data-message-id={message.id}>
                   {newDay && (
                     <p className="my-4 flex items-center gap-3 text-xs text-gray-600 before:h-px before:grow before:bg-gray-200 after:h-px after:grow after:bg-gray-200">
                       {day}
@@ -250,7 +439,22 @@ function LoadedHistory({
           </ol>
         )}
       </div>
+      {hasNewMessages && (
+        <button
+          type="button"
+          className={`${secondaryButton} m-2 self-center`}
+          onClick={() => {
+            if (scroll.current)
+              scroll.current.scrollTop = scroll.current.scrollHeight;
+            setHasNewMessages(false);
+          }}
+        >
+          New messages · Jump to latest
+        </button>
+      )}
+      <SyncStatus status={status} />
       <div className="space-y-2 border-t border-gray-200 bg-white px-4 py-3">
+        {!!syncError && <ErrorMessage message={inboxError(syncError)} />}
         {!!read.error && <ErrorMessage message={inboxError(read.error)} />}
         {read.notice && (
           <p role="status" className="text-xs font-medium text-[#005555]">

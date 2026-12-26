@@ -1,14 +1,22 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { ArrowLeft, PanelRight, RefreshCw, StickyNote } from "lucide-react";
 
 import { inputClass, secondaryButton } from "@/components/crm/crm-ui";
 import { label } from "@/lib/crm";
+import { inboxIntervals } from "@/lib/inbox-polling";
 import { conversationsPath } from "@/lib/whatsapp-inbox";
 import type { ConversationDetails } from "@/lib/whatsapp-inbox";
-import { isAccessError, useCrmQuery } from "./inbox-data";
+import { isAccessError, SyncStatus, useCrmQuery } from "./inbox-data";
 import { useInboxWorkspace } from "./inbox-workspace";
 import { Avatar, iconButton, LoadError, LoadingRows } from "./inbox-ui";
 import CustomerDetails from "./customer-details";
@@ -16,19 +24,24 @@ import MessageHistory from "./message-history";
 import InboxNotes from "./inbox-notes";
 
 export default function InboxThread({ id }: { id: string }) {
+  const router = useRouter();
   const [revision, setRevision] = useState(0);
   const [rejected, setRejected] = useState<unknown>();
   const [notice, setNotice] = useState("");
-  const { refresh } = useInboxWorkspace();
+  const { refresh, showAccessNotice } = useInboxWorkspace();
   const result = useCrmQuery<ConversationDetails>(
     rejected ? null : `${conversationsPath}/${id}`,
     revision,
+    { interval: inboxIntervals.details },
   );
   const error = rejected ?? result?.error;
 
   useEffect(() => {
-    if (isAccessError(result?.error)) refresh();
-  }, [result?.error, refresh]);
+    if (isAccessError(error)) {
+      showAccessNotice(error);
+      router.replace("/whatsapp", { scroll: false });
+    }
+  }, [error, router, showAccessNotice]);
 
   function invalidate(message = "") {
     setNotice(message);
@@ -37,15 +50,18 @@ export default function InboxThread({ id }: { id: string }) {
     refresh();
   }
 
-  function rejectAccess(error: unknown) {
+  const rejectAccess = useCallback((error: unknown) => {
     if (isAccessError(error)) {
       setNotice("");
       setRejected(error);
-      refresh();
     }
-  }
+  }, []);
+  const refreshLeadScope = useCallback(() => {
+    setRevision((value) => value + 1);
+    refresh();
+  }, [refresh]);
 
-  if (error)
+  if ((error && !result?.data) || rejected)
     return (
       <section aria-label="Conversation unavailable" className="p-4">
         <Link href="/whatsapp" className={secondaryButton}>
@@ -58,18 +74,34 @@ export default function InboxThread({ id }: { id: string }) {
       </section>
     );
 
-  if (!result?.data) return <LoadingRows label="Loading conversation" />;
+  if (!result?.data)
+    return (
+      <>
+        <SyncStatus status={result?.status} />
+        <LoadingRows label="Loading conversation" />
+      </>
+    );
 
   return (
     <ThreadContent
-      key={`${id}:${revision}`}
+      key={id}
       conversation={result.data}
       notice={notice}
+      sync={result}
+      revision={revision}
       onRefresh={() => invalidate()}
       onAssigned={() => invalidate("Lead assignment updated.")}
       onAccessError={rejectAccess}
+      onLeadAccessError={refreshLeadScope}
     />
   );
+}
+
+const widePanel = "(min-width: 80rem)";
+function subscribeDetails(callback: () => void) {
+  const query = window.matchMedia(widePanel);
+  query.addEventListener("change", callback);
+  return () => query.removeEventListener("change", callback);
 }
 
 function ThreadContent({
@@ -78,12 +110,21 @@ function ThreadContent({
   onRefresh,
   onAssigned,
   onAccessError,
+  onLeadAccessError,
+  sync,
+  revision,
 }: {
   conversation: ConversationDetails;
   notice: string;
   onRefresh: () => void;
   onAssigned: () => void;
   onAccessError: (error: unknown) => void;
+  onLeadAccessError: () => void;
+  sync: {
+    status?: Parameters<typeof SyncStatus>[0]["status"];
+    error?: unknown;
+  };
+  revision: number;
 }) {
   const [leadId, setLeadId] = useState(conversation.leads[0]?.id ?? "");
   const [section, setSection] = useState<"messages" | "notes">("messages");
@@ -93,7 +134,18 @@ function ThreadContent({
   const detailsHeading = useRef<HTMLHeadingElement>(null);
   const detailsToggle = useRef<HTMLButtonElement>(null);
   const notesInput = useRef<HTMLTextAreaElement>(null);
-  const lead = conversation.leads.find((item) => item.id === leadId);
+  const lead =
+    conversation.leads.find((item) => item.id === leadId) ??
+    conversation.leads[0];
+  const leadScope = conversation.leads
+    .map(({ id }) => id)
+    .sort()
+    .join(",");
+  const detailsVisible = useSyncExternalStore(
+    subscribeDetails,
+    () => window.matchMedia(widePanel).matches,
+    () => false,
+  );
   const name =
     conversation.customerDisplayName ||
     conversation.contact?.name ||
@@ -162,7 +214,7 @@ function ThreadContent({
             <label className="flex flex-wrap items-center gap-2 text-xs font-semibold">
               <span>Selected CRM lead</span>
               <select
-                value={leadId}
+                value={lead?.id ?? ""}
                 onChange={(event) => setLeadId(event.target.value)}
                 className={`${inputClass} min-w-0 grow py-2 text-xs`}
               >
@@ -196,6 +248,7 @@ function ThreadContent({
             </button>
           </div>
         </header>
+        <SyncStatus status={sync.status} stale={!!sync.error} />
         {notice && (
           <p
             role="status"
@@ -208,9 +261,12 @@ function ThreadContent({
           className={`min-h-0 grow flex-col ${section === "messages" ? "flex" : "hidden"}`}
         >
           <MessageHistory
+            key={leadScope}
             conversationId={conversation.id}
-            active={section === "messages" && !detailsOpen}
+            active={section === "messages" && (!detailsOpen || detailsVisible)}
+            refreshRevision={revision}
             onAccessError={onAccessError}
+            onScopeChange={onLeadAccessError}
           />
         </div>
         {notesOpened && (
@@ -220,8 +276,10 @@ function ThreadContent({
             <InboxNotes
               conversation={conversation}
               lead={lead}
+              active={section === "notes" && (!detailsOpen || detailsVisible)}
               inputRef={notesInput}
               onAccessError={onAccessError}
+              onScopeChange={onLeadAccessError}
             />
           </div>
         )}
@@ -255,9 +313,11 @@ function ThreadContent({
         <CustomerDetails
           conversation={conversation}
           lead={lead}
+          revision={revision}
+          active={detailsVisible || detailsOpen}
           onAddNote={() => showNotes(true)}
           onAssigned={onAssigned}
-          onAccessError={onAccessError}
+          onAccessError={onLeadAccessError}
         />
       </aside>
     </div>

@@ -1116,6 +1116,144 @@ describe('Workspace API', () => {
         .expect(200);
     }
 
+    it('syncs signed webhook bursts and checks cached message scope after assignment changes', async () => {
+      const number = '12025550159';
+      await sendWhatsApp('sync-initial', number, 'text', 1_750_000_500, {
+        content: 'Original sync enquiry',
+      }).expect(200);
+      await processor.processPendingMessages();
+      const [original] = await testDb.db
+        .select()
+        .from(inbound)
+        .where(eq(inbound.providerMessageId, 'sync-initial'));
+      expect(original).toMatchObject({ processingStatus: 'processed' });
+      expect(original.leadId).toBeTruthy();
+      const path = `/conversations/${original.conversationId}`;
+      await inbox('get', path).expect(404);
+      const initial = await inbox(
+        'get',
+        `${path}/messages`,
+        managerCookie,
+      ).expect(200);
+      expect(initial.body.items.map(({ id }: { id: string }) => id)).toEqual([
+        original.id,
+      ]);
+      expect(initial.body.syncCursor).toBeTruthy();
+      const baseline = await inbox(
+        'get',
+        '/conversations/unread-count',
+        managerCookie,
+      )
+        .query({ notifications: 'true' })
+        .expect(200);
+      expect(baseline.body.notifications.items).toEqual([]);
+
+      await Promise.all([
+        sendWhatsApp('sync-delayed', number, 'text', 1_750_000_400, {
+          content: 'Delayed sync enquiry',
+        }).expect(200),
+        sendWhatsApp('sync-recent', number, 'text', 1_750_000_600, {
+          content: 'Recent sync enquiry',
+        }).expect(200),
+      ]);
+      await processor.processPendingMessages();
+      const feed = `${path}/messages/sync`;
+      const first = await inbox('get', feed, managerCookie)
+        .query({
+          cursor: initial.body.syncCursor,
+          limit: 1,
+          known: original.id,
+        })
+        .expect(200);
+      expect(first.body.hasMore).toBe(true);
+      expect(first.body.known).toEqual([
+        expect.objectContaining({ id: original.id, readAt: null }),
+      ]);
+      const second = await inbox('get', feed, managerCookie)
+        .query({ cursor: first.body.cursor, limit: 1 })
+        .expect(200);
+      expect(second.body.hasMore).toBe(false);
+      expect(
+        [...first.body.items, ...second.body.items]
+          .map(({ content }) => content)
+          .sort((a, b) => a.localeCompare(b)),
+      ).toEqual(['Delayed sync enquiry', 'Recent sync enquiry']);
+      expect(
+        (
+          await inbox('get', feed, managerCookie)
+            .query({ cursor: second.body.cursor })
+            .expect(200)
+        ).body.items,
+      ).toEqual([]);
+
+      const unread = await inbox(
+        'get',
+        '/conversations/unread-count',
+        managerCookie,
+      )
+        .query({
+          notifications: 'true',
+          since: baseline.body.notifications.asOf,
+        })
+        .expect(200);
+      expect(unread.body.notifications.items.map(({ id }) => id)).toEqual(
+        expect.arrayContaining([
+          first.body.items[0].id,
+          second.body.items[0].id,
+        ]),
+      );
+      expect(unread.body.notifications.items[0]).toEqual({
+        id: expect.any(String),
+        conversationId: expect.any(String),
+        receivedAt: expect.any(String),
+      });
+      await inbox('patch', `${path}/read`, managerCookie)
+        .send({ messageIds: [original.id] })
+        .expect(200);
+      await inbox('post', `${path}/notes`, managerCookie)
+        .send({ leadId: original.leadId, content: 'Sync test note' })
+        .expect(201);
+      await assign(original.leadId!, agentId);
+      const granted = await inbox('get', `${path}/messages`).expect(200);
+      expect(granted.body.items.map(({ content }) => content)).toEqual([
+        'Delayed sync enquiry',
+        'Original sync enquiry',
+        'Recent sync enquiry',
+      ]);
+      expect(granted.body.items.every(({ read }) => !read)).toBe(true);
+      const notes = await inbox('get', `${path}/notes`).expect(200);
+      expect(notes.body.items).toEqual([
+        expect.objectContaining({ content: 'Sync test note' }),
+      ]);
+
+      const otherLead = await createLead(managerCookie, `+${number}`);
+      await assign(otherLead, agentId);
+      const other = await seedMessage(
+        'sync-other-lead',
+        number,
+        otherLead,
+        'Still authorized',
+        '2026-02-01T00:00:00.000000Z',
+      );
+      await assign(original.leadId!, secondAgent.id);
+      const revoked = await inbox('get', feed)
+        .query({
+          cursor: granted.body.syncCursor,
+          known: `${original.id},${other.id}`,
+        })
+        .expect(200);
+      expect(revoked.body.known.map(({ id }) => id)).toEqual([other.id]);
+      expect(revoked.body.items.map(({ content }) => content)).toEqual([
+        'Still authorized',
+      ]);
+      expect(
+        (await inbox('get', `${path}/notes`).expect(200)).body.items,
+      ).toEqual([]);
+      await assign(otherLead, secondAgent.id);
+      await inbox('get', feed).query({ known: original.id }).expect(404);
+      await inbox('get', feed, financeCookie).expect(403);
+    });
+
     async function seedMessage(
       providerId: string,
       phone: string,

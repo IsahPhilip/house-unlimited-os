@@ -36,6 +36,7 @@ export const whatsappConversations = pgTable("whatsapp_conversations", {
   senderName: varchar("sender_name", { length: 200 }),
   contactId: uuid("contact_id").references(() => crmContacts.id, { onDelete: "set null" }),
   lastMessageAt: timestamp("last_message_at", { withTimezone: true }),
+  inboxChangedAt: timestamp("inbox_changed_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
@@ -165,6 +166,8 @@ export const whatsappInboundMessages =
         .defaultNow()
         .notNull(),
 
+      inboxChangedAt: timestamp("inbox_changed_at", { withTimezone: true }),
+
       leadId: uuid("lead_id")
         .references(
           () => crmLeads.id,
@@ -227,6 +230,12 @@ export const whatsappInboundMessages =
       }).onDelete("restrict"),
       index("whatsapp_conversation_messages_idx")
         .on(table.conversationId, table.providerTimestamp, table.receivedAt, table.id),
+      index("whatsapp_conversation_sync_idx")
+        .on(table.conversationId, table.inboxChangedAt, table.id)
+        .where(sql`${table.inboxChangedAt} IS NOT NULL`),
+      index("whatsapp_inbox_received_idx")
+        .on(table.receivedAt, table.id)
+        .where(sql`${table.conversationId} IS NOT NULL`),
       index("whatsapp_inbound_recent_idx")
         .on(table.wabaId, table.phoneNumberId, table.providerTimestamp, table.id),
       index("whatsapp_lead_messages_idx")
